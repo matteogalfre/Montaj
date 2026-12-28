@@ -67,6 +67,8 @@ class NativeEngineBridge(context: Context) : EngineBridge {
 
     override fun call(request: String): String = api.call(request)
 
+    override fun adoptLightCopy(original: String, copy: String) = api.adoptLightCopy(original, copy)
+
     override fun preview(projectPath: String): PreviewBridge = NativePreview(api.preview(projectPath))
 }
 
@@ -99,6 +101,7 @@ private class NativePreview(private val preview: Preview) : PreviewBridge {
     override fun duration(): Double = preview.duration()
     override fun isPlaying(): Boolean = preview.isPlaying()
     override fun slower(): Boolean = preview.stats().fallbacks > 0uL
+    override fun easy(on: Boolean) = preview.setEasy(on)
     override fun release() {
         preview.detachSurface()
         preview.close()

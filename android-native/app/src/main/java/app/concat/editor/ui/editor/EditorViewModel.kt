@@ -5,30 +5,38 @@ package app.concat.editor.ui.editor
 
 import android.app.Application
 import androidx.annotation.StringRes
+import app.concat.editor.BuildConfig
 import app.concat.editor.R
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.PowerManager
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import android.util.Log
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.concat.editor.api.AppliedEffect
+import app.concat.editor.api.ApiException
+import app.concat.editor.api.Beats
 import app.concat.editor.api.ClipBounds
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.Commands
 import app.concat.editor.api.JobTracker
+import app.concat.editor.api.Marks
 import app.concat.editor.api.ProjectView
 import app.concat.editor.api.ShapeCard
+import app.concat.editor.api.SpeedPoint
 import app.concat.editor.api.errorMessage
 import app.concat.editor.api.wasCancelled
 import app.concat.editor.concat
 import app.concat.editor.engine.PreviewBridge
 import app.concat.editor.export.ExportChoice
+import app.concat.editor.media.LightCopies
+import app.concat.editor.media.copyIn
+import app.concat.editor.media.heat
+import app.concat.editor.media.isSound
 import java.io.File
-import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,7 +46,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -54,6 +66,8 @@ data class EditorUi(
     val playing: Boolean = false,
     /** The preview draws the slower way: the phone's graphics failed under it. */
     val previewSlower: Boolean = false,
+    /** How far the light copies the preview plays are (0..1); none once they are written. */
+    val lightCopies: Float? = null,
     val busy: Boolean = false,
     val message: String? = null,
     /** The clip a reverse is being written for, and how far it is (0..1). */
@@ -64,6 +78,12 @@ data class EditorUi(
     val stickers: List<ShapeCard> = emptyList(),
     /** The cover the project names, painted; none while it names none (the timeline shows its first frame). */
     val cover: Bitmap? = null,
+    /** The files being added: which one, of how many. */
+    val importing: Pair<Int, Int>? = null,
+    /** The beats of each song asked about, by its file's id. */
+    val beats: Map<String, Beats> = emptyMap(),
+    /** How far the search for the people cut out is (0..1). */
+    val cutting: Float? = null,
 )
 
 /**
@@ -80,7 +100,12 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     val exports get() = app.exports
     val models get() = app.models
 
-    @Volatile private var preview: PreviewBridge? = null
+    private val opened = MutableStateFlow<PreviewBridge?>(null)
+    private var preview: PreviewBridge?
+        get() = opened.value
+        set(value) {
+            opened.value = value
+        }
     /** The surface waiting for the preview, when it came first. */
     private var pending: Triple<Surface, Int, Int>? = null
     private val edits = Mutex()
@@ -96,6 +121,33 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     private var hidden = false
     /** The write waiting for the edits to pause; see [saveSoon]. */
     private var saving: Job? = null
+
+    /** The phone is so hot that no light copy is started. */
+    private val hot = MutableStateFlow(false)
+    private val copies = LightCopies(
+        application, api.engine, app.exports, hot, viewModelScope, path,
+        onAdopted = ::redraw,
+        onFailed = { say(t(R.string.phoneEditor_lightCopyFailed, it.name)) },
+    )
+
+    init {
+        viewModelScope.launch {
+            val media = ui.map { it.view?.media }.distinctUntilChanged()
+            copies.sweep(media.filterNotNull().first())
+            media.collect { if (it != null && !closed) copies.ensure(it) }
+        }
+        viewModelScope.launch {
+            copies.progress.collect { done -> _ui.update { it.copy(lightCopies = done) } }
+        }
+        // A hot phone plays a softer picture, and a very hot one starts no copy.
+        viewModelScope.launch {
+            combine(heat(application), opened) { status, shown -> status to shown }.collect { (status, shown) ->
+                hot.value = status >= PowerManager.THERMAL_STATUS_SEVERE
+                // A preview let go meanwhile, as the project closes, refuses.
+                withContext(Dispatchers.IO) { runCatching { shown?.easy(status >= PowerManager.THERMAL_STATUS_MODERATE) } }
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -216,6 +268,11 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         seeks.trySend(at)
     }
 
+    /** The frame under the playhead drawn again: its file has a light copy now. */
+    private fun redraw() {
+        if (!_ui.value.playing) seeks.trySend(_ui.value.position)
+    }
+
     fun select(clipId: String?) = _ui.update { it.copy(selected = clipId) }
 
     // -- edits --
@@ -242,7 +299,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                     Log.w(TAG, "$label failed", error)
                     say(error.message ?: t(R.string.phoneEditor_didNotWork, label))
                 } finally {
-                    _ui.update { it.copy(busy = false) }
+                    _ui.update { it.copy(busy = false, importing = null) }
                     saveSoon()
                 }
             }
@@ -502,6 +559,111 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
+    /** The speed through the selected clip, or one pace again with none. */
+    fun setSpeedCurve(points: List<SpeedPoint>?) {
+        val clip = selectedClip() ?: return
+        change(t(R.string.common_speed)) { apply(Commands.setClipSpeedCurve(clip.id, points)) }
+    }
+
+    // -- a song's beats --
+
+    private val listening = HashSet<String>()
+
+    /** The beats of the file [mediaId], heard once and kept. */
+    fun findBeats(mediaId: String) {
+        if (mediaId in _ui.value.beats || !listening.add(mediaId)) return
+        viewModelScope.launch {
+            try {
+                val beats = api.beatsFind(path, mediaId)
+                _ui.update { it.copy(beats = it.beats + (mediaId to beats)) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(TAG, "beats.find failed", error)
+                say(error.message ?: t(R.string.phoneJobs_didNotWork))
+            } finally {
+                listening -= mediaId
+            }
+        }
+    }
+
+    /** What the API refuses an edit to the beat for, in the app's own words. */
+    private suspend fun onBeats(refusal: Int, edit: suspend () -> ProjectView): ProjectView? = try {
+        // Clips already on the beat, or too short for a longer one, stay
+        // where they are; a button that did nothing at all looks broken.
+        edit().also { if (it.clips == _ui.value.view?.clips) say(t(R.string.phoneEditor_beatsAlready)) }
+    } catch (error: ApiException) {
+        if (error.code != "invalid") throw error
+        Log.w(TAG, "no edit to the beat: ${error.message}")
+        say(t(refusal))
+        null
+    }
+
+    fun cutOnBeats(marks: Marks) {
+        val song = selectedClip() ?: return
+        change(t(R.string.beats_cut)) { onBeats(R.string.beats_nothingToCut) { api.beatsCut(path, song.id, marks) } }
+    }
+
+    fun arrangeOnBeats(marks: Marks) {
+        val song = selectedClip() ?: return
+        change(t(R.string.beats_arrange)) { onBeats(R.string.beats_nothingToArrange) { api.beatsArrange(path, song.id, marks, fit = false) } }
+    }
+
+    // -- people cut out of their background --
+
+    private var cuttingJob: String? = null
+
+    init {
+        // Masks for whatever is cut out, again as those clips change: one
+        // trimmed longer shows moments nobody looked at yet.
+        viewModelScope.launch {
+            ui.map { ui -> ui.view?.clips?.filter { it.cutout }?.map { Triple(it.mediaId, it.sourceStart, it.duration * it.speed) }.orEmpty().toSet() }
+                .distinctUntilChanged().conflate().collect { wanted ->
+                    if (wanted.isEmpty() || closed) return@collect
+                    delay(CUTOUT_PAUSE_MS)
+                    findMasks()
+                }
+        }
+    }
+
+    private suspend fun findMasks() {
+        _ui.update { it.copy(cutting = 0f) }
+        try {
+            api.cutoutFind(path, onStarted = { cuttingJob = it }, onProgress = { done -> _ui.update { it.copy(cutting = done) } })
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if ((error as? ApiException)?.code != "cancelled") {
+                Log.w(TAG, "cutout.find failed", error)
+                say(error.message ?: t(R.string.phoneJobs_didNotWork))
+            }
+        } finally {
+            cuttingJob = null
+            _ui.update { it.copy(cutting = null) }
+        }
+        if (closed) return
+        withContext(Dispatchers.IO) { runCatching { preview?.refresh() } }
+        redraw()
+    }
+
+    /** The person in the selected clip kept alone, or the whole picture back; back too while they are still being looked for. */
+    fun toggleCutout() {
+        val clip = selectedClip() ?: return
+        if (clip.cutout) stopCutting()
+        change(t(R.string.phoneEditor_cutout)) { apply(Commands.setClipCutout(clip.id, !clip.cutout)) }
+    }
+
+    private fun stopCutting() {
+        val job = cuttingJob ?: return
+        app.scope.launch {
+            try {
+                api.cutoutCancel(job)
+            } catch (error: Exception) {
+                Log.w(TAG, "cutout cancel failed", error)
+            }
+        }
+    }
+
     fun setSpeed(speed: Double) {
         val clip = selectedClip() ?: return
         change(t(R.string.common_speed)) { apply(Commands.setClipSpeed(clip.id, speed)) }
@@ -688,7 +850,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         change(t(R.string.mediaPane_import)) {
             var view: ProjectView? = null
             val ids = mutableListOf<String>()
-            for (uri in uris) {
+            for ((at, uri) in uris.withIndex()) {
+                _ui.update { it.copy(importing = at + 1 to uris.size) }
                 val file = withContext(Dispatchers.IO) { copyIn(uri) }
                 val after = api.import(path, file.absolutePath)
                 view = after
@@ -698,6 +861,15 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             if (ids.isEmpty()) return@change view
             val start = if (audio) _ui.value.position else view?.pictureEnd ?: 0.0
             apply(Commands.addClipsInSequence(ids, start))
+        }
+    }
+
+    /** Files shared to the app, each kind where [import] puts it: pictures at the end, sound at the playhead. */
+    fun take(uris: List<Uri>) {
+        viewModelScope.launch {
+            val (sounds, pictures) = withContext(Dispatchers.IO) { uris.partition { app.isSound(it) } }
+            import(pictures, audio = false)
+            import(sounds, audio = true)
         }
     }
 
@@ -736,18 +908,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
-    private fun copyIn(uri: Uri): File {
-        val resolver = getApplication<Application>().contentResolver
-        var name = "picked-${System.currentTimeMillis()}"
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) name = it.getString(0) ?: name
-        }
-        // Each pick its own file: two picks of one name are two files.
-        val target = File(app.mediaDir, "${System.currentTimeMillis()}-${name.replace('/', '_')}")
-        val input = resolver.openInputStream(uri) ?: throw IOException("The provider would not open $uri")
-        input.use { stream -> target.outputStream().use { stream.copyTo(it, 1 shl 20) } }
-        return target
-    }
+    private fun copyIn(uri: Uri): File = app.copyIn(uri)
 
     // -- export --
 
@@ -761,7 +922,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             } catch (error: Exception) {
                 Log.w(TAG, "save before export failed", error)
             }
-            exports.start(path, view.name.ifBlank { "Concat" }, view.width, view.height, choice)
+            exports.start(path, view.name.ifBlank { BuildConfig.APP_NAME }, view.width, view.height, choice)
                 .onFailure { say(it.message ?: t(R.string.phoneEditor_exportNotStarted)) }
         }
     }
@@ -823,6 +984,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     fun close(done: () -> Unit) {
         if (closed) return done()
         closed = true
+        copies.stop()
+        stopCutting()
         val shown = preview
         preview = null
         viewModelScope.launch {
@@ -876,6 +1039,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         if (shown != null) app.scope.launch(Dispatchers.IO) { shown.release() }
     }
 
+    /** Something another screen has to say about this project. */
+    fun tell(message: String) = say(message)
     fun dismissMessage() = _ui.update { it.copy(message = null) }
     private fun t(@StringRes id: Int, vararg args: Any): String = getApplication<Application>().getString(id, *args)
     private fun say(message: String) = _ui.update { it.copy(message = message) }
@@ -892,5 +1057,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         private const val COVER_SIDE = 160
         /** How long the edits pause before they are written, as on the desktop. */
         private const val SAVE_PAUSE_MS = 1500L
+        /** How long a cut-out clip rests before the person in it is looked for: a trim still going would start it over. */
+        private const val CUTOUT_PAUSE_MS = 600L
     }
 }

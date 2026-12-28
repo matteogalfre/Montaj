@@ -504,6 +504,7 @@ impl Studio {
             color_space,
             canvas,
             nearest: false,
+            read_for: None,
         };
         let monitor = self.host.monitor.clone();
         let out_dir = project_dir.join("frames");

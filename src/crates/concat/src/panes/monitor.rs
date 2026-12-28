@@ -384,6 +384,7 @@ impl MonitorPane {
                 frame.canvas.a,
             ],
             nearest,
+            read_for: None,
         };
         if !studio.playing {
             self.cadence.report(frame.rate.display_per_second());

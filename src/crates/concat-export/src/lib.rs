@@ -3528,7 +3528,7 @@ fn frame_request(
     still: bool,
 ) -> concat_media::FrameRequest {
     concat_media::FrameRequest::new(&layer.media, layer.source_time, width, height)
-        .covering(plan.width.max(width), plan.height.max(height))
+        .covering(plan.read_for.0.max(width), plan.read_for.1.max(height))
         .as_still(still)
         .in_range(plan.built.ranges.get(&layer.clip).copied())
         // The compositor fits the picture into its place, so an untreated
@@ -3536,6 +3536,7 @@ fn frame_request(
         // clip, unless a cutout has to cut it in eight bits.
         .at_any_size(true)
         .deep_when_untreated(!plan.built.cutouts.contains_key(&layer.clip))
+        .from_light_copy(plan.light)
 }
 
 /// [`preview_sources`] for one instant of a plan already built. With
@@ -3683,6 +3684,29 @@ pub struct PreviewPlan {
     height: u32,
     /// What the timeline is output in.
     output: Signal,
+    /// Its frames are read from each file's light copy where it has one;
+    /// see [`PreviewPlan::from_light_copies`].
+    light: bool,
+    /// The frame size its files are read for; see [`PreviewPlan::read_for`].
+    read_for: (u32, u32),
+}
+
+impl PreviewPlan {
+    /// Reads every file from its light copy where it has one
+    /// (`ReaderPool::adopt_copy`): a phone's preview.
+    pub fn from_light_copies(mut self, light: bool) -> Self {
+        self.light = light;
+        self
+    }
+
+    /// Reads the files as for a frame of this size, though it draws a
+    /// smaller one: a phone that draws small to keep up goes on with the
+    /// pictures it has, where another level of the footage would have them
+    /// all decoded again.
+    pub fn read_for(mut self, size: (u32, u32)) -> Self {
+        self.read_for = (size.0.max(self.width), size.1.max(self.height));
+        self
+    }
 }
 
 /// Builds the plan for `clips` at one output size and rate. The costly
@@ -3737,6 +3761,8 @@ pub fn preview_plan(
         width,
         height,
         output: output_of(color_space),
+        light: false,
+        read_for: (width, height),
     }
 }
 

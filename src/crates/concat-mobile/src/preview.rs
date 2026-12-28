@@ -148,6 +148,12 @@ impl Preview {
         Ok(described)
     }
 
+    /// Plays at half the size while `on`: the phone is hot, and a picture a
+    /// little softer beats one that stutters. A paused picture stays whole.
+    pub fn set_easy(&self, on: bool) {
+        self.renderer.easy(on);
+    }
+
     /// Lets the Surface go; returns once nothing draws on it, as
     /// `surfaceDestroyed` requires.
     pub fn detach_surface(&self) {

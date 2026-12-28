@@ -91,6 +91,7 @@ fn playback_feel() {
         color_space: Default::default(),
         canvas: [0, 0, 0, 255],
         nearest: false,
+        read_for: None,
     };
     // The paused frame where play is pressed, as the window has it - and
     // a check that the clips are pictures at all.

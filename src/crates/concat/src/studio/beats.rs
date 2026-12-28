@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use concat_doc::model::{BeatMarks, Media, MediaKind};
-use concat_speech::beats::{Beats, VERSION};
+use concat_footage::song::{chosen, placed};
+use concat_speech::beats::Beats;
 
 use super::*;
 
@@ -23,69 +24,15 @@ pub(crate) struct HeardBeats {
     pub beats: Option<Arc<Beats>>,
 }
 
-/// The cache entry's name: the path, and the file's size and change time
-/// so a file replaced in place is heard again, and the analysis version so
-/// a better one is too.
-fn beats_key(path: &str) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let changed = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_secs());
-    Some(format!(
-        "{:016x}-{}-{changed}-v{VERSION}.beats",
-        concat_host::media::fnv1a(path.as_bytes()),
-        meta.len()
-    ))
-}
-
 /// Hears `path`'s beats, from the project's cache when they are there.
 pub(crate) fn heard_beats(id: String, path: String, project: String) -> HeardBeats {
-    let cached =
-        beats_key(&path).and_then(|key| concat_host::media::artwork_file(&project, &key).ok());
-    if let Some(file) = &cached
-        && let Ok(bytes) = std::fs::read(file)
-        && let Some(beats) = Beats::decode(&bytes)
-    {
-        return HeardBeats {
-            id,
-            beats: Some(Arc::new(beats)),
-        };
+    let heard = concat_footage::song::hear(&project, &path, &AtomicBool::new(false), |_| {});
+    if let Err(error) = &heard {
+        log::warn!("beats: {} could not be heard: {error}", file_name_of(&path));
     }
-    let begun = std::time::Instant::now();
-    let heard = concat_speech::beats::analyse_file(
-        std::path::Path::new(&path),
-        None,
-        &AtomicBool::new(false),
-        |_| {},
-    );
-    match heard {
-        Ok(beats) => {
-            log::info!(
-                "beats: {} heard in {}: {} beats, {}",
-                file_name_of(&path),
-                concat_log::span(begun.elapsed()),
-                beats.beats.len(),
-                beats
-                    .tempo
-                    .map_or("no tempo".to_owned(), |tempo| format!("{tempo:.1} BPM"))
-            );
-            if let Some(file) = &cached {
-                if let Some(parent) = file.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(file, beats.encode());
-            }
-            HeardBeats {
-                id,
-                beats: Some(Arc::new(beats)),
-            }
-        }
-        Err(error) => {
-            log::warn!("beats: {} could not be heard: {error}", file_name_of(&path));
-            HeardBeats { id, beats: None }
-        }
+    HeardBeats {
+        id,
+        beats: heard.ok().map(Arc::new),
     }
 }
 
@@ -458,46 +405,6 @@ impl Studio {
             .filter(|(_, clip)| !clip.sound.muted)
             .flat_map(|(_, clip)| self.clip_beats(clip).0.into_iter().map(|(time, _)| time))
             .collect()
-    }
-}
-
-/// `beats` of a file as a clip at `start` plays them: those from
-/// `source_start` for `duration` timeline seconds at `speed`, in timeline
-/// seconds, with whether each starts a bar.
-fn placed(
-    beats: &Beats,
-    start: f64,
-    source_start: f64,
-    duration: f64,
-    speed: f64,
-) -> Vec<(f64, bool)> {
-    let to = source_start + duration * speed;
-    beats
-        .beats
-        .iter()
-        .filter(|beat| beat.time >= source_start && beat.time < to)
-        .map(|beat| (start + (beat.time - source_start) / speed, beat.downbeat))
-        .collect()
-}
-
-/// The beats Marks asks for of `placed`: all (as the zoom has room for,
-/// or every one), every second beat counted from each bar's first, or the
-/// bars' first beats.
-fn chosen(placed: &[(f64, bool)], marks: &BeatMarks) -> Vec<(f64, bool)> {
-    match marks {
-        BeatMarks::Second => {
-            let mut since_bar = 0usize;
-            placed
-                .iter()
-                .filter(|(_, bar)| {
-                    since_bar = if *bar { 0 } else { since_bar + 1 };
-                    since_bar.is_multiple_of(2)
-                })
-                .copied()
-                .collect()
-        }
-        BeatMarks::Bar => placed.iter().filter(|(_, bar)| *bar).copied().collect(),
-        _ => placed.to_vec(),
     }
 }
 

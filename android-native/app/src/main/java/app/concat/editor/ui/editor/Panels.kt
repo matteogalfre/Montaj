@@ -52,6 +52,7 @@ import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.PackageInfo
 import app.concat.editor.api.ProjectView
+import app.concat.editor.api.SpeedPoint
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.GhostButton
@@ -78,10 +79,25 @@ private val SPEEDS = listOf(0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0)
 
 /** Speed on a log rail from 0.1x to 10x, with the usual stops as chips. */
 @Composable
-fun SpeedPanel(clip: Clip, onApply: (Double) -> Unit, onClose: () -> Unit) {
+fun SpeedPanel(clip: Clip, onApply: (Double) -> Unit, onCurve: (List<SpeedPoint>?) -> Unit, onClose: () -> Unit) {
     // The rail is log2 of the speed, so 1x sits in the middle.
-    var rail by remember(clip.id) { mutableFloatStateOf(log2(clip.speed).toFloat()) }
+    var rail by remember(clip.id, clip.speedCurve == null) { mutableFloatStateOf(log2(clip.speed).toFloat()) }
     ToolPanel(stringResource(R.string.common_speed), onClose = onClose, onConfirm = onClose) {
+        val curved = clip.speedCurve != null
+        val kinds: @Composable () -> Unit = {
+            ChoiceChip(stringResource(R.string.speedRamp_constant), selected = !curved, onClick = { if (curved) onCurve(null) })
+            // Level at the pace it plays, so nothing changes until a point moves.
+            ChoiceChip(stringResource(R.string.speedRamp_curve), selected = curved, onClick = {
+                if (!curved) onCurve(listOf(SpeedPoint(0.0, clip.speed), SpeedPoint(1.0, clip.speed)))
+            })
+        }
+        if (curved) {
+            SpeedCurveEditor(clip, onCurve, kinds)
+            return@ToolPanel
+        }
+        if (clip.kind == ClipKind.Video || clip.kind == ClipKind.Audio) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) { kinds() }
+        }
         ValueSlider(
             stringResource(R.string.common_speed),
             rail,

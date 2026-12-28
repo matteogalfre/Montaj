@@ -29,6 +29,7 @@ pub mod people;
 pub mod picture;
 pub mod reframe;
 pub mod shots;
+pub mod song;
 pub mod sound;
 pub mod store;
 #[cfg(test)]

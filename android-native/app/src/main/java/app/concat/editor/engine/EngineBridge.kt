@@ -30,6 +30,12 @@ interface EngineBridge {
     /** One request, `{"method": ...}`, and its reply: `{"result": ...}` or `{"error": ...}`. */
     fun call(request: String): String
 
+    /**
+     * The preview and the timeline's pictures read [copy] in place of
+     * [original] for as long as it is there; an export never does.
+     */
+    fun adoptLightCopy(original: String, copy: String) {}
+
     /** The picture and sound of an open project. */
     fun preview(projectPath: String): PreviewBridge
 }
@@ -50,6 +56,9 @@ interface PreviewBridge {
     fun position(): Double
     fun duration(): Double
     fun isPlaying(): Boolean
+
+    /** Plays at half the size while [on]: the phone is hot. */
+    fun easy(on: Boolean) {}
 
     /** Lets the preview's device and audio stream go. */
     fun release()

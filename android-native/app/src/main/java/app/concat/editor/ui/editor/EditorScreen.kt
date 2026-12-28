@@ -4,6 +4,7 @@
 package app.concat.editor.ui.editor
 
 import android.app.Application
+import android.net.Uri
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Constraints
@@ -111,10 +112,10 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover, Beats }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
-private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters)
+private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.Beats)
 
 /** One tool of the bottom toolbar. */
 private class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val active: Boolean = false, val onClick: () -> Unit)
@@ -127,7 +128,19 @@ private class Tool(val icon: ImageVector, val label: String, val enabled: Boolea
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: String? = null) {
+fun EditorScreen(
+    path: String,
+    session: Int,
+    onClosed: () -> Unit,
+    startTool: String? = null,
+    /** Files shared to the app for this project; [onTaken] once they are being added. */
+    incoming: List<Uri> = emptyList(),
+    onTaken: () -> Unit = {},
+    /** Asks the editor to save and close, for what comes next. */
+    leave: Boolean = false,
+    /** Something to say as it opens. */
+    note: String? = null,
+) {
     val application = LocalContext.current.applicationContext as Application
     val model: EditorViewModel = viewModel(
         key = "$path#$session",
@@ -233,6 +246,13 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             pickForCaptions.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
         }
     }
+    LaunchedEffect(incoming, view != null) {
+        if (incoming.isEmpty() || view == null) return@LaunchedEffect
+        model.take(incoming)
+        onTaken()
+    }
+    LaunchedEffect(leave) { if (leave) model.close(onClosed) }
+    LaunchedEffect(note) { if (note != null) model.tell(note) }
     val coverImage = remember(ui.cover) { ui.cover?.asImageBitmap() }
     val selected = view?.clip(ui.selected)
     val mainTrackId = view?.let { v -> v.tracks.getOrNull(mainTrackIndex(v))?.id }
@@ -274,7 +294,13 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                     val (w, h) = if (roomW / roomH > aspect) Pair(roomH * aspect, roomH) else Pair(roomW, roomW / aspect)
                     Box(Modifier.size(w, h).background(Color.Black)) {
                         PreviewSurface(model, Modifier.fillMaxSize())
-                        if (ui.previewSlower) SlowerPreviewNote(Modifier.align(Alignment.BottomCenter))
+                        if (ui.previewSlower) PreviewNote(stringResource(R.string.phoneEditor_slowerPreview), Modifier.align(Alignment.BottomCenter))
+                        ui.lightCopies?.let { done ->
+                            PreviewNote(stringResource(R.string.phoneEditor_lightCopies, (done * 100).toInt()), Modifier.align(Alignment.TopCenter))
+                        }
+                        ui.importing?.let { (at, of) ->
+                            PreviewNote(stringResource(R.string.phoneEditor_importing, at, of), Modifier.align(Alignment.TopCenter))
+                        }
                         PreviewOverlay(
                             view = view,
                             position = ui.position,
@@ -365,6 +391,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 panel = Panel.Cover
                             },
                             cover = coverImage,
+                            beats = ui.beats,
                         )
                     }
             },
@@ -375,7 +402,10 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                         Box(Modifier.fillMaxWidth()) {
                             val close = { panel = null }
                             when (shownPanel) {
-                                Panel.Speed -> selected?.let { SpeedPanel(it, model::setSpeed, close) }
+                                Panel.Speed -> selected?.let { SpeedPanel(it, model::setSpeed, model::setSpeedCurve, close) }
+                                Panel.Beats -> selected?.let {
+                                    BeatsPanel(it, ui.beats[it.mediaId], model::findBeats, model::cutOnBeats, model::arrangeOnBeats, close)
+                                }
                                 Panel.Volume -> selected?.let { VolumePanel(it, model::setVolume, model::toggleMute, close) }
                                 Panel.Opacity -> selected?.let { OpacityPanel(it, model::setOpacity, close) }
                                 Panel.Fade -> selected?.let { FadePanel(it, model::setFades, close) }
@@ -444,6 +474,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 else pickReplacement.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             },
                             reversing = ui.reversing,
+                            cutting = ui.cutting,
                             view = view,
                             selectMain = { model.selectAtPlayhead(mainTrackId) },
                             split = {
@@ -706,6 +737,8 @@ private class ToolActions(
     val replace: (Boolean) -> Unit,
     /** The clip a reverse is being written for, and how far it is. */
     val reversing: Pair<String, Float>?,
+    /** How far the search for the people cut out is; none when nothing is looked for. */
+    val cutting: Float?,
     /** The project as it stands: which files are a template's slots. */
     val view: ProjectView?,
     val selectMain: () -> Unit,
@@ -779,6 +812,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         if (selected.kind == ClipKind.Text) add(Tool(ConcatIcons.TextMark, stringResource(R.string.titleBar_edit), active = panel == Panel.TextEdit, onClick = open(Panel.TextEdit)))
         add(Tool(ConcatIcons.Split, stringResource(R.string.phoneEditor_split), onClick = a.split))
         if (selected.kind != ClipKind.Text) add(Tool(ConcatIcons.SpeedConstant, stringResource(R.string.common_speed), active = panel == Panel.Speed, onClick = open(Panel.Speed)))
+        if (selected.kind == ClipKind.Audio) add(Tool(ConcatIcons.Waveform, stringResource(R.string.beats_title), active = panel == Panel.Beats, onClick = open(Panel.Beats)))
         if (sound) add(Tool(ConcatIcons.Volume, stringResource(R.string.phoneCommon_volume), active = panel == Panel.Volume, onClick = open(Panel.Volume)))
         if (sound) add(Tool(ConcatIcons.Curves, stringResource(R.string.motion_fade), active = panel == Panel.Fade, onClick = open(Panel.Fade)))
         add(Tool(ConcatIcons.Trash, stringResource(R.string.common_delete), onClick = m::delete))
@@ -791,6 +825,17 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         if (selected.placeable) add(Tool(ConcatIcons.Wand, stringResource(R.string.phoneClipLook_animation), active = panel == Panel.Animation, onClick = open(Panel.Animation)))
         if (picture) add(Tool(ConcatIcons.Frame, stringResource(R.string.clipInspector_crop), active = panel == Panel.Crop, onClick = open(Panel.Crop)))
         if (picture) add(Tool(ConcatIcons.MaskCircle, stringResource(R.string.mask_title), active = panel == Panel.Mask, onClick = open(Panel.Mask)))
+        if (picture) {
+            val looking = a.cutting?.takeIf { selected.cutout }
+            add(
+                Tool(
+                    ConcatIcons.Cutout,
+                    if (looking != null) stringResource(R.string.phoneEditor_cuttingOut, (looking * 100).toInt()) else stringResource(R.string.phoneEditor_cutout),
+                    active = selected.cutout,
+                    onClick = m::toggleCutout,
+                ),
+            )
+        }
         if (picture) add(Tool(ConcatIcons.Pause, stringResource(R.string.timelinePane_freeze), onClick = m::freeze))
         if (selected.kind == ClipKind.Video || selected.kind == ClipKind.Audio) {
             val running = a.reversing
@@ -858,13 +903,13 @@ private fun RenameDialog(current: String, onDismiss: () -> Unit, onRename: (Stri
 }
 
 /**
- * Said over the preview once it draws the slower way: this phone's graphics
- * failed under it, so playback may stutter. Exports are not affected.
+ * Said over the preview: that it draws the slower way because this phone's
+ * graphics failed under it, or how far the light copies it plays are.
  */
 @Composable
-private fun SlowerPreviewNote(modifier: Modifier) {
+private fun PreviewNote(text: String, modifier: Modifier) {
     Text(
-        stringResource(R.string.phoneEditor_slowerPreview),
+        text,
         modifier = modifier
             .padding(6.dp)
             .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))

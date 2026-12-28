@@ -114,6 +114,16 @@ impl EditorApi {
         call_with(&self.api, &request)
     }
 
+    /// From now on the preview and the timeline's pictures read `copy` in
+    /// place of `original`: the same video, smaller, written by the app on
+    /// the phone's own chip. An export still reads the original, and so
+    /// does the preview once the copy is gone from disk.
+    pub fn adopt_light_copy(&self, original: String, copy: String) {
+        concat_host::scheduler()
+            .pool()
+            .adopt_copy(std::path::Path::new(&original), copy.into());
+    }
+
     /// The picture and sound of `project_path`, which must be open here
     /// (`project.open` or `project.create` first). One at a time is what a
     /// phone wants: each holds a GPU device and an audio stream.
@@ -624,6 +634,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A curve drawn on a clip is read back as it was drawn, and gone once
+    /// the clip plays at one pace; a cutout is there until it is taken off.
+    #[test]
+    fn a_speed_curve_and_a_cutout_are_read_as_they_were_set() {
+        let (api, dir) = api();
+        let (_, path) = create(&api, &dir);
+        let view = everything(&api, &path);
+        let cut = |view: &Value| clips(view, "video")[0].clone();
+        let id = cut(&view)["id"].clone();
+        assert!(cut(&view).get("speedCurve").is_none() && cut(&view).get("cutout").is_none());
+        let points = json!([
+            { "at": 0.0, "speed": 1.0, "slope": 0.0 },
+            { "at": 0.5, "speed": 3.0, "slope": 0.0 },
+            { "at": 1.0, "speed": 1.0, "slope": 0.0 },
+        ]);
+        let set =
+            json!({ "op": "setClipSpeedCurve", "clipId": id, "curve": points, "ripple": true });
+        let curved = cut(&edit(&api, &path, set));
+        let read = curved["speedCurve"].as_array().expect("a curve");
+        assert_eq!(read.len(), 3, "{curved}");
+        assert!(
+            near(&read[1]["at"], 0.5) && near(&read[1]["speed"], 3.0),
+            "{curved}"
+        );
+        assert!(near(&read[1]["slope"], 0.0), "{curved}");
+        let level =
+            json!({ "op": "setClipSpeedCurve", "clipId": id, "curve": null, "ripple": true });
+        assert!(cut(&edit(&api, &path, level)).get("speedCurve").is_none());
+
+        let person = json!({ "op": "setClipCutout", "clipId": id, "cutout": { "mode": "auto", "subject": "person" } });
+        assert_eq!(cut(&edit(&api, &path, person))["cutout"], true);
+        let whole = json!({ "op": "setClipCutout", "clipId": id, "cutout": null });
+        assert!(cut(&edit(&api, &path, whole)).get("cutout").is_none());
     }
 
     #[test]

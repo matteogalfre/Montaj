@@ -5,10 +5,15 @@ package app.concat.editor.api
 
 import android.util.Log
 import app.concat.editor.engine.EngineBridge
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -292,12 +297,86 @@ class ConcatApi(val engine: EngineBridge) {
 
     suspend fun reverseCancel(job: String) = request(method("reverse.cancel").put("job", job))
 
+    /**
+     * A job from its start to its end: [start] asks for it and names it,
+     * [onProgress] hears each `prefix.progress`, and what comes back is its
+     * `prefix.done`. A `prefix.failed` is thrown.
+     */
+    private suspend fun job(prefix: String, onStarted: (String) -> Unit = {}, onProgress: (JSONObject) -> Unit, start: suspend () -> String): JSONObject =
+        coroutineScope {
+            // Listening before it is asked for: the first event may come before the reply that names it.
+            val heard = Channel<JSONObject>(Channel.UNLIMITED)
+            val ear = launch(start = CoroutineStart.UNDISPATCHED) {
+                rawEvents.collect { if (it.optString("event").startsWith("$prefix.")) heard.trySend(it) }
+            }
+            try {
+                val job = start()
+                onStarted(job)
+                for (event in heard) {
+                    if (event.optString("job") != job) continue
+                    when (event.optString("event")) {
+                        "$prefix.done" -> return@coroutineScope event
+                        "$prefix.failed" -> throw ApiException(
+                            event.optJSONObject("error")?.optString("code") ?: "failed",
+                            event.errorMessage("the editor said no"),
+                        )
+                        else -> onProgress(event)
+                    }
+                }
+                throw ApiException("failed", "the editor stopped answering")
+            } finally {
+                ear.cancel()
+            }
+        }
+
+    // -- a song's beats --
+
+    /** Finds the beats of a file in the bin; at once when the project has heard it before. */
+    suspend fun beatsFind(path: String, mediaId: String, onProgress: (Float) -> Unit = {}): Beats = Beats.from(
+        job("beats", onProgress = { onProgress(it.optDouble("fraction", 0.0).toFloat()) }) {
+            (request(method("beats.find").put("path", path).put("mediaId", mediaId)) as JSONObject).getString("job")
+        },
+    )
+
+    /** Every picture over the song [clipId] split at its beats, one undo step. */
+    suspend fun beatsCut(path: String, clipId: String, marks: Marks) =
+        view(method("beats.cut").put("path", path).put("clipId", clipId).put("marks", marks.wire))
+
+    /** The pictures laid one after another over the song [clipId], changing on its beats; with [fit], ending when it does. */
+    suspend fun beatsArrange(path: String, clipId: String, marks: Marks, fit: Boolean) =
+        view(method("beats.arrange").put("path", path).put("clipId", clipId).put("marks", marks.wire).put("fit", fit))
+
+    // -- people cut out of their background --
+
+    /** Finds the masks the timeline's cutouts still need; returns once they are all there. */
+    suspend fun cutoutFind(path: String, onStarted: (String) -> Unit, onProgress: (Float) -> Unit) {
+        job("cutout", onStarted, { onProgress(it.optDouble("fraction", 0.0).toFloat()) }) {
+            (request(method("cutout.find").put("path", path)) as JSONObject).getString("job")
+        }
+    }
+
+    suspend fun cutoutCancel(job: String) = request(method("cutout.cancel").put("job", job))
+
+    /** [file] into the bin of the project at [path]; its id there. */
+    suspend fun importId(path: String, file: File): String {
+        val after = import(path, file.absolutePath)
+        return after.createdId ?: after.media.firstOrNull { it.path == file.absolutePath || File(it.path).name == file.name }?.id
+            ?: throw ApiException("failed", "${file.name} is not in the bin")
+    }
+
     private fun method(name: String) = JSONObject().put("method", name)
 
     private companion object {
         const val TAG = "concat-api"
     }
 }
+
+/**
+ * How soft a cutout's edge is, as a share of the picture's width: about a
+ * pixel of the mask. The document's own softness left a band of the
+ * background shining all round a person.
+ */
+private const val CUTOUT_EDGE = 0.002
 
 /** The edit commands as `edit.apply` carries them (concat-api's wire.rs): `{"op": ..., camelCase fields}`. */
 object Commands {
@@ -342,6 +421,15 @@ object Commands {
 
     fun setClipSpeed(clipId: String, speed: Double) =
         op("setClipSpeed").put("clipId", clipId).put("speed", speed).put("ripple", true)
+
+    /** The speed through a clip, point by point; back to one pace with none. */
+    fun setClipSpeedCurve(clipId: String, points: List<SpeedPoint>?) =
+        op("setClipSpeedCurve").put("clipId", clipId).put("ripple", true)
+            .put("curve", if (points == null) JSONObject.NULL else JSONArray().apply { points.forEach { put(it.toJson()) } })
+
+    /** The person in a clip kept and what is behind them taken away, or the whole picture back. */
+    fun setClipCutout(clipId: String, on: Boolean) = op("setClipCutout").put("clipId", clipId)
+        .put("cutout", if (on) JSONObject().put("mode", "auto").put("subject", "person").put("feather", CUTOUT_EDGE) else JSONObject.NULL)
 
     fun trimClip(clipId: String, edge: String, delta: Double, ripple: Boolean) =
         op("trimClip").put("clipId", clipId).put("edge", edge).put("delta", delta).put("ripple", ripple)

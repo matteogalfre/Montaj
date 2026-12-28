@@ -61,6 +61,32 @@ pub fn lay(
     (from, to): (Tick, Tick),
     rate: Rate,
 ) -> Vec<Piece> {
+    let (mut out, over) = fit(clips, beats, marks, (from, to), rate);
+    let Some(last) = out.last() else {
+        return out;
+    };
+    let mut at = last.start + last.len;
+    for (item, len) in over {
+        out.push(Piece {
+            item,
+            from: TickDur::ZERO,
+            start: at,
+            len,
+        });
+        at += len;
+    }
+    out
+}
+
+/// [`lay`], with the clips the song has no room for told apart instead of
+/// laid after the rest: for a montage that ends when the song does.
+pub fn fit(
+    clips: &[(ItemId, TickLen)],
+    beats: &[Beat],
+    marks: &[Tick],
+    (from, to): (Tick, Tick),
+    rate: Rate,
+) -> (Vec<Piece>, Vec<(ItemId, TickLen)>) {
     let on_frame = |at: Tick| rate.snap(at, Snap::Nearest).unwrap_or(at);
     let inside = |at: &Tick| *at > from && *at < to;
     let mut marks: Vec<Tick> = marks
@@ -75,7 +101,7 @@ pub fn lay(
         .filter(inside)
         .collect();
     if marks.is_empty() || clips.is_empty() {
-        return Vec::new();
+        return (Vec::new(), clips.to_vec());
     }
     // A flash before the first change or after the last is a mistake to
     // look at.
@@ -143,19 +169,7 @@ pub fn lay(
             at = end;
         }
     }
-    if out.is_empty() {
-        return out;
-    }
-    for (item, len) in over {
-        out.push(Piece {
-            item,
-            from: TickDur::ZERO,
-            start: at,
-            len,
-        });
-        at += len;
-    }
-    out
+    (out, over)
 }
 
 /// The middle of some numbers; zero for none.
@@ -239,6 +253,26 @@ mod tests {
         let used: std::collections::BTreeSet<_> = pieces.iter().map(|p| p.item).collect();
         assert_eq!(used.len(), 10, "none is lost");
         assert_eq!(pieces.last().unwrap().len, clips(&[2.0])[0].1, "left whole");
+    }
+
+    #[test]
+    fn a_montage_that_ends_with_its_song_says_what_is_over() {
+        let beats = song(4);
+        let clips = clips(&[2.0; 10]);
+        let to = at(4.0);
+        let (pieces, over) = fit(
+            &clips,
+            &beats,
+            &paced(&beats, 10),
+            (at(0.0), to),
+            Rate::FPS_30,
+        );
+        assert!(pieces.iter().all(|p| p.start + p.len <= to));
+        assert_eq!(pieces.last().map(|p| p.start + p.len), Some(to));
+        let used: std::collections::BTreeSet<_> = pieces.iter().map(|p| p.item).collect();
+        assert!(!over.is_empty());
+        assert_eq!(used.len() + over.len(), 10, "each is one or the other");
+        assert!(over.iter().all(|(item, _)| !used.contains(item)));
     }
 
     #[test]

@@ -32,8 +32,8 @@ class ConcatApplication : Application() {
     val api: ConcatApi by lazy { ConcatApi(engine.getOrThrow()) }
     val exports: ExportManager by lazy { ExportManager(this, api, scope) }
     val models: ModelStore by lazy { ModelStore(this, api, scope) }
-    /** The timeline's filmstrips and waveforms, cached in memory. */
-    val media: MediaCache by lazy { MediaCache(api, scope) }
+    /** The timeline's filmstrips and waveforms, cached in memory; the strips on disk too, which Android may clear. */
+    val media: MediaCache by lazy { MediaCache(api, scope, File(cacheDir, "strips")) }
 
     /**
      * Where new projects are made: "Concat" in the app's folder on shared

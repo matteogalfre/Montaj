@@ -576,7 +576,11 @@ fn strip_of(
     let pass = if exact {
         frames <= STRIP_SEQUENTIAL_FRAMES
     } else {
+        // Never on a phone that knows its keyframes, one a second in what it
+        // films: the pass takes its video chip from the picture playing, and
+        // a timeline scrolling by asks for strip after strip.
         pixels <= STRIP_GLANCE_PIXELS
+            && (!cfg!(target_os = "android") || video.keyframes.is_empty())
     };
     if pass {
         // The pass is exact, but it decodes every frame at full size, and a
@@ -633,6 +637,7 @@ fn read_through(
     let mut options = DecodeOptions::default()
         .scaled_to(width, height)
         .at_a_glance()
+        .direct(true)
         .threaded(STRIP_THREADS);
     if from > 0.0 {
         options = options.starting_at(Rational::approximate(from).unwrap_or(Rational::ZERO));
@@ -643,6 +648,12 @@ fn read_through(
     let mut produced = 0u64;
     let mut last: Option<Frame> = None;
     while index < count {
+        // A phone's chips draw only the pictures the tiles take.
+        if decoder.is_direct()
+            && let Some(next) = Rational::approximate(instant(index))
+        {
+            decoder.skip_to(next);
+        }
         let Ok(Some(frame)) = decoder.next_frame() else {
             break;
         };
@@ -671,6 +682,42 @@ fn read_through(
     Ok(())
 }
 
+/// How a strip reads keyframes. On two threads on a phone, whose cores are
+/// few and whose picture is what a person watches.
+fn keyframe_options(width: u32, height: u32) -> DecodeOptions {
+    let options = DecodeOptions::default()
+        .scaled_to(width, height)
+        .nearest_keyframes();
+    if cfg!(target_os = "android") {
+        options.threaded(STRIP_THREADS)
+    } else {
+        options
+    }
+}
+
+/// Runs `work` behind everything else on a phone: on a thread of low
+/// priority, which the decoder's own threads take after. A timeline scrolls
+/// under the playhead and asks for strips all the while, and at the
+/// picture's own priority each cost it a few frames.
+pub fn behind_the_picture<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    #[cfg(target_os = "android")]
+    {
+        std::thread::scope(|scope| {
+            let quiet = scope.spawn(|| {
+                // SAFETY: a plain system call. On Linux it is the calling
+                // thread's priority alone that changes.
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+                work()
+            });
+            quiet
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    work()
+}
+
 /// How long, in seconds, a filmstrip tile's slice of the footage must be
 /// before keyframes are tried in place of a pass through it. Phones and
 /// cameras write a keyframe every second or so, so a slice this long
@@ -692,13 +739,7 @@ fn keyframe_tiles(
     height: u32,
     tiles: &mut [Option<Frame>],
 ) -> Result<bool, String> {
-    let mut decoder = Decoder::open(
-        path,
-        &DecodeOptions::default()
-            .scaled_to(width, height)
-            .nearest_keyframes(),
-    )
-    .map_err(describe)?;
+    let mut decoder = Decoder::open(path, &keyframe_options(width, height)).map_err(describe)?;
     for (index, tile) in tiles.iter_mut().enumerate() {
         let end = from + slice * (index as f64 + 1.0) - 1e-3;
         let time = Rational::approximate(end).unwrap_or(Rational::ZERO);
@@ -735,13 +776,7 @@ fn seek_each(
     height: u32,
     tiles: &mut [Option<Frame>],
 ) -> Result<(), String> {
-    let mut decoder = Decoder::open(
-        path,
-        &DecodeOptions::default()
-            .scaled_to(width, height)
-            .nearest_keyframes(),
-    )
-    .map_err(describe)?;
+    let mut decoder = Decoder::open(path, &keyframe_options(width, height)).map_err(describe)?;
     let before = |index: usize| keyframes.partition_point(|key| key.as_f64() <= instant(index));
     for (index, tile) in tiles.iter_mut().enumerate() {
         // The caller fills an empty tile with the picture before it.

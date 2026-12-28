@@ -278,10 +278,17 @@ pub fn mediacodec_decoder(codec: ffmpeg::codec::Id, format: Pixel) -> Option<&'s
 /// keeps up to eight warm readers plus the filmstrip's and the export's,
 /// while what a person watches needs few at once: the clip under the
 /// playhead, the next one ready at a cut, and one more for a layer over
-/// them or a scrub elsewhere. So three; the fourth reader on decodes on
-/// the CPU as before, and a seat comes free when its reader closes or
-/// falls back.
-pub const MEDIACODEC_READERS: usize = 3;
+/// them or a scrub elsewhere. Three were too few all the same: they stayed
+/// with readers sitting idle in the pool, and the 4K clip then playing was
+/// decoded on the CPU, at two pictures a second on a Galaxy S24+ whose chip
+/// takes sixteen. So eight, of which the pool leaves at most
+/// [`IDLE_MEDIACODEC_READERS`] idle; past that a reader decodes on the CPU,
+/// and a seat comes free when its reader closes or falls back.
+pub const MEDIACODEC_READERS: usize = 8;
+
+/// Readers the pool keeps on the chip before an idle one is closed for the
+/// next: two sides of a cut, a layer over them, and one to spare.
+pub(crate) const IDLE_MEDIACODEC_READERS: usize = 4;
 
 /// A bounded count of readers holding something scarce.
 pub(crate) struct Seats {
@@ -877,7 +884,7 @@ fn hardware_format(
 /// codec calls this again, without the device's format, when setting the
 /// device up for the stream failed, and that second call is how a stream
 /// the hardware refuses ends up decoding in software with no help from us.
-unsafe extern "C" fn pick_format(
+pub(crate) unsafe extern "C" fn pick_format(
     context: *mut sys::AVCodecContext,
     formats: *const sys::AVPixelFormat,
 ) -> sys::AVPixelFormat {

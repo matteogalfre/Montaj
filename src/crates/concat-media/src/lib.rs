@@ -26,6 +26,8 @@ pub mod pool;
 pub mod prefetch;
 pub mod probe;
 pub mod samples;
+#[cfg(target_os = "android")]
+mod surface;
 pub mod svg;
 pub mod treat;
 

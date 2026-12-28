@@ -26,7 +26,7 @@
 //! is one an API caller can perform, with the same clamps and the same
 //! refusals.
 
-use crate::wire::{Command, ShapeStyle, TextStyle, VideoSettings};
+use crate::wire::{BeatMarks, Command, ShapeStyle, TextStyle, VideoSettings};
 use concat_host::export::Progress;
 use concat_host::media::MediaSummary;
 use concat_host::templates::TemplateInfo;
@@ -507,6 +507,64 @@ pub enum Request {
     /// [`Event::ReverseFailed`] carrying [`ErrorCode::Cancelled`].
     #[serde(rename = "reverse.cancel")]
     ReverseCancel {
+        /// The job [`Started`] named.
+        job: String,
+    },
+
+    /// Listens for the beats of a file in the bin, as a job:
+    /// [`Event::BeatsProgress`] as it goes, ending in [`Event::BeatsDone`]
+    /// or [`Event::BeatsFailed`]. Heard once and kept in the project's
+    /// cache: asked again, it answers at once.
+    #[serde(rename = "beats.find")]
+    BeatsFind {
+        /// The project folder.
+        path: String,
+        /// The file, by its id in the bin.
+        media_id: String,
+    },
+    /// Splits every clip over a song at the song's beats: one undo step.
+    /// Refused until [`Event::BeatsDone`] has told the song's beats.
+    #[serde(rename = "beats.cut")]
+    BeatsCut {
+        /// The project folder.
+        path: String,
+        /// The song's clip.
+        clip_id: String,
+        /// Which beats; [`BeatMarks::Zoom`] is every one.
+        marks: BeatMarks,
+    },
+    /// Lays the clips of the track with the most footage one after another
+    /// over a song, each change on a beat: one undo step. Refused until
+    /// [`Event::BeatsDone`] has told the song's beats.
+    #[serde(rename = "beats.arrange")]
+    BeatsArrange {
+        /// The project folder.
+        path: String,
+        /// The song's clip.
+        clip_id: String,
+        /// Which beats to change on; [`BeatMarks::Zoom`] picks a pace by
+        /// the song and the number of clips.
+        marks: BeatMarks,
+        /// End together: the clips the song has no room for are taken off
+        /// the timeline, and a song that outlasts the clips stops with
+        /// them, faded out.
+        #[serde(default)]
+        fit: bool,
+    },
+    /// Finds the masks the timeline's cutouts still need, as a job:
+    /// [`Event::CutoutProgress`] as it goes, ending in
+    /// [`Event::CutoutDone`] or [`Event::CutoutFailed`]. A preview draws a
+    /// clip uncut until its masks are found.
+    #[serde(rename = "cutout.find")]
+    CutoutFind {
+        /// The project folder.
+        path: String,
+    },
+    /// Stops the running search for masks; those found are kept. Its job
+    /// then ends with [`Event::CutoutFailed`] carrying
+    /// [`ErrorCode::Cancelled`].
+    #[serde(rename = "cutout.cancel")]
+    CutoutCancel {
         /// The job [`Started`] named.
         job: String,
     },
@@ -1344,7 +1402,8 @@ impl From<Result<Reply, ApiError>> for Response {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all_fields = "camelCase")]
 pub enum Event {
-    /// A cutout's masks are being found ahead of an export.
+    /// A cutout's masks are being found, ahead of an export or because
+    /// [`Request::CutoutFind`] asked.
     #[serde(rename = "cutout.progress")]
     CutoutProgress {
         /// The job.
@@ -1552,6 +1611,60 @@ pub enum Event {
         /// Why.
         error: ApiError,
     },
+    /// The listening for beats moved on.
+    #[serde(rename = "beats.progress")]
+    BeatsProgress {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// How far it is, `0..=1`.
+        fraction: f32,
+    },
+    /// A file's beats are heard. The job is over.
+    #[serde(rename = "beats.done")]
+    BeatsDone {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// The file they are of.
+        media_id: String,
+        /// Beats a minute; none for a sound with no beat.
+        tempo: Option<f64>,
+        /// Every beat, in seconds of the file.
+        beats: Vec<f64>,
+        /// Those that start a bar, by their place in `beats`.
+        bars: Vec<usize>,
+    },
+    /// The listening did not finish. The job is over.
+    #[serde(rename = "beats.failed")]
+    BeatsFailed {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// Why.
+        error: ApiError,
+    },
+    /// Every mask the timeline's cutouts need is found. The job is over.
+    #[serde(rename = "cutout.done")]
+    CutoutDone {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+    },
+    /// The search for masks did not finish. The job is over.
+    #[serde(rename = "cutout.failed")]
+    CutoutFailed {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// Why.
+        error: ApiError,
+    },
 }
 
 impl Event {
@@ -1585,7 +1698,12 @@ impl Event {
             | Event::SpeechFailed { job, .. }
             | Event::ReverseProgress { job, .. }
             | Event::ReverseDone { job, .. }
-            | Event::ReverseFailed { job, .. } => job,
+            | Event::ReverseFailed { job, .. }
+            | Event::BeatsProgress { job, .. }
+            | Event::BeatsDone { job, .. }
+            | Event::BeatsFailed { job, .. }
+            | Event::CutoutDone { job, .. }
+            | Event::CutoutFailed { job, .. } => job,
         }
     }
 }

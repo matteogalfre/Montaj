@@ -13,4 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
  */
 object Wakefulness {
     val held = MutableStateFlow(false)
+
+    /** A light copy is being written (media/LightCopies.kt), which stops with the screen. */
+    val copying = MutableStateFlow(false)
 }

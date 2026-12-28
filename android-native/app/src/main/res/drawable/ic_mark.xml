@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A play triangle cut in two, in the middle of the 108 every launcher crops. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group>
+        <clip-path android:pathData="M0,0H76.236L27.636,108H0z" />
+        <path android:fillColor="#0E0E10" android:pathData="M38.5,33.9c0,-3 3.2,-4.8 5.8,-3.3l33,19.9c2.6,1.6 2.6,5.3 0,6.9l-33,19.9c-2.6,1.5 -5.8,-0.3 -5.8,-3.3z" />
+    </group>
+    <group>
+        <clip-path android:pathData="M83.364,0H108V108H34.764z" />
+        <path android:fillColor="#0E0E10" android:pathData="M38.5,33.9c0,-3 3.2,-4.8 5.8,-3.3l33,19.9c2.6,1.6 2.6,5.3 0,6.9l-33,19.9c-2.6,1.5 -5.8,-0.3 -5.8,-3.3z" />
+    </group>
+</vector>

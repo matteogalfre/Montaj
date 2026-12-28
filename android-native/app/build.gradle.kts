@@ -11,15 +11,26 @@ plugins {
 val hasEngineBindings = file("src/main/java/uniffi").isDirectory
 
 // The version is the workspace's (src/Cargo.toml), as every other build of
-// Concat reads it. The version code continues the one the Slint app's
-// packager gave every release (1 << 24, then major, minor and patch a byte
-// each: 0.2.12 is 16777740), so this app installs over it as an update.
+// Concat reads it.
 val concatVersion: String = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("../src/Cargo.toml").readText())
     ?.groupValues?.get(1)
     ?: throw GradleException("no version in src/Cargo.toml")
-val concatVersionCode: Int = concatVersion.substringBefore('-').split('.').map { it.toInt() }
+
+// What this build calls itself, everywhere a person reads it: under the
+// icon, in the app's words and in the folder of its exports. The project
+// folder on the phone, the files and the packages keep Concat's name.
+val appName = "Montaj"
+
+// Its own version, apart from Concat's (which the engine still reports).
+// Raise it for every release: the version code comes from it, above every
+// Concat 0.x this was ever installed as.
+val appVersion = "1.0.0"
+val appVersionCode: Int = appVersion.split('.').map { it.toInt() }
     .let { (major, minor, patch) -> (1 shl 24) + (major shl 16) + (minor shl 8) + patch }
+
+// Where this build's source and its bug reports live.
+val appRepository = "matteogalfre/Montaj"
 
 // The ABIs to package: the phones' arm64 unless told otherwise
 // (-Pabis=arm64-v8a,x86_64 for an emulator on an x86_64 runner).
@@ -32,12 +43,16 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // The shipping app's id: this replaces the Slint app on the phone.
-        applicationId = "app.concat.editor"
+        // An id of its own: this build sits beside the official Concat.
+        applicationId = "app.concat.editor.perso"
         minSdk = 26
         targetSdk = 35
-        versionCode = concatVersionCode
-        versionName = concatVersion
+        versionCode = appVersionCode
+        versionName = appVersion
+        manifestPlaceholders["appName"] = appName
+        buildConfigField("String", "APP_NAME", "\"$appName\"")
+        buildConfigField("String", "APP_REPOSITORY", "\"$appRepository\"")
+        buildConfigField("String", "CONCAT_VERSION", "\"$concatVersion\"")
         ndk { abiFilters += abis }
         buildConfigField("boolean", "ENGINE_BINDINGS", hasEngineBindings.toString())
         // CI's emulator build only (-Psmoke=true): exports a pushed clip on
@@ -88,6 +103,11 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // The preview's light copies, made on the phone's video chip
+    // (media/LightCopies.kt).
+    implementation("androidx.media3:media3-transformer:1.8.0")
+    implementation("androidx.media3:media3-effect:1.8.0")
+    implementation("androidx.media3:media3-common:1.8.0")
     // UniFFI's Kotlin calls the engine through JNA.
     implementation("net.java.dev.jna:jna:5.15.0@aar")
 }
@@ -108,6 +128,14 @@ abstract class ConcatLocales : DefaultTask() {
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val kotlin: ConfigurableFileCollection
+
+    /** The name the words use for the app, in place of Concat. */
+    @get:Input
+    abstract val appName: Property<String>
+
+    /** Its repository on GitHub, which the words send bug reports to. */
+    @get:Input
+    abstract val repository: Property<String>
 
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
@@ -169,7 +197,9 @@ abstract class ConcatLocales : DefaultTask() {
             languages += code to name
             val body = StringBuilder("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Made from src/crates/concat/locales/$code.json by the concatLocales task: edit that file. -->\n<resources>\n")
             for (key in wanted) {
-                val value = data[key] as? String ?: continue
+                val value = (data[key] as? String ?: continue)
+                    .replace("jub0t/Concat", repository.get())
+                    .replace("Concat", appName.get())
                 val formatted = Regex("""\{\d+\}""").containsMatchIn(english[key] as String)
                 val attr = if (formatted) "" else " formatted=\"false\""
                 body.append("    <string name=\"${key.replace('.', '_')}\"$attr>${xml(value, formatted)}</string>\n")
@@ -193,9 +223,12 @@ abstract class ConcatLocales : DefaultTask() {
     }
 }
 
+val shownName = appName
 val concatLocales = tasks.register<ConcatLocales>("concatLocales") {
     locales.set(rootProject.layout.projectDirectory.dir("../src/crates/concat/locales"))
     kotlin.from(layout.projectDirectory.dir("src/main/java"), layout.projectDirectory.dir("src/native/java"))
+    appName.set(shownName)
+    repository.set(appRepository)
     outputDir.set(layout.buildDirectory.dir("generated/concatLocales/res"))
 }
 

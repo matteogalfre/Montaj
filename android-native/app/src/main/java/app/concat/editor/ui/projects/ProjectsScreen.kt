@@ -4,6 +4,9 @@
 package app.concat.editor.ui.projects
 
 import android.app.Application
+import android.net.Uri
+import android.util.Log
+import app.concat.editor.BuildConfig
 import app.concat.editor.R
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
@@ -71,6 +74,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.concat.editor.api.ProjectInfo
 import app.concat.editor.concat
+import app.concat.editor.media.copiesOnlyOf
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
@@ -240,7 +244,21 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
                     app.api.close(project.path, save = false)
                 } catch (_: Exception) {
                 }
-                withContext(Dispatchers.IO) { File(project.path).deleteRecursively() }
+                // The ones the list does not show count too: a folder there
+                // but fallen out of the recents is still somebody's work.
+                val known = app.api.listProjects().map { File(it.path) }.filter { it.isDirectory }
+                withContext(Dispatchers.IO) {
+                    val folder = File(project.path)
+                    val others = known + app.projectsDir.listFiles { file -> file.isDirectory }.orEmpty()
+                    val copies = copiesOnlyOf(folder, others, app.mediaDir)
+                    // Only once the project is gone: half deleted, it still
+                    // needs its files.
+                    if (folder.deleteRecursively()) {
+                        val freed = copies.sumOf { it.length() }
+                        val gone = copies.count { it.delete() }
+                        Log.i("concat-media", "a project deleted, and $gone of its ${copies.size} copies: $freed bytes")
+                    }
+                }
             } catch (error: Exception) {
                 _ui.update { it.copy(message = error.message) }
             }
@@ -264,6 +282,11 @@ private fun tileColumns() = (LocalConfiguration.current.screenWidthDp / 200).coe
 fun ProjectsScreen(
     onOpen: (path: String, tool: String?) -> Unit,
     onSettings: () -> Unit = {},
+    /** Files shared to the app for a montage; [onTaken] once the dialog has them. */
+    montageOf: List<Uri>? = null,
+    onTaken: () -> Unit = {},
+    /** A montage made: its project, and something to say about it. */
+    onMontage: (path: String, note: String?) -> Unit = { path, _ -> onOpen(path, null) },
     model: ProjectsViewModel = viewModel(),
 ) {
     val ui by model.ui.collectAsStateWithLifecycle()
@@ -271,6 +294,13 @@ fun ProjectsScreen(
     var searching by rememberSaveable { mutableStateOf(false) }
     var creating by remember { mutableStateOf<String?>(null) }
     var templates by remember { mutableStateOf(false) }
+    var montage by remember { mutableStateOf<List<Uri>?>(null) }
+    LaunchedEffect(montageOf) {
+        if (montageOf != null) {
+            montage = montageOf
+            onTaken()
+        }
+    }
     var renaming by remember { mutableStateOf<ProjectInfo?>(null) }
     var deleting by remember { mutableStateOf<ProjectInfo?>(null) }
     LaunchedEffect(Unit) { model.reload() }
@@ -286,7 +316,7 @@ fun ProjectsScreen(
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Concat", style = ConcatType.display, color = ConcatColors.fg, modifier = Modifier.weight(1f))
+                    Text(BuildConfig.APP_NAME, style = ConcatType.display, color = ConcatColors.fg, modifier = Modifier.weight(1f))
                     IconAction(ConcatIcons.Settings, stringResource(R.string.common_settings), onSettings)
                 }
                 if (ui.fake) {
@@ -297,6 +327,7 @@ fun ProjectsScreen(
         item(span = { GridItemSpan(maxLineSpan) }) { NewProjectCard { creating = "" } }
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                QuickAction(ConcatIcons.Wand, stringResource(R.string.phoneMontage_title), Modifier.weight(1f)) { montage = emptyList() }
                 QuickAction(ConcatIcons.Rows, stringResource(R.string.mediaPane_autoCaptions), Modifier.weight(1f)) { creating = "captions" }
                 QuickAction(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), Modifier.weight(1f)) { creating = "speech" }
                 QuickAction(ConcatIcons.Slot, stringResource(R.string.mediaPane_templates), Modifier.weight(1f)) { templates = true }
@@ -346,6 +377,18 @@ fun ProjectsScreen(
             onCreate = { name, aspect ->
                 creating = null
                 model.create(name, aspect) { path -> onOpen(path, tool.ifEmpty { null }) }
+            },
+        )
+    }
+    montage?.let { given ->
+        val noBeat = stringResource(R.string.phoneMontage_noBeat)
+        MontageDialog(
+            given,
+            name = stringResource(R.string.phoneMontage_defaultName, datedName()),
+            onDismiss = { montage = null },
+            onMade = { made ->
+                montage = null
+                onMontage(made.path, noBeat.takeIf { !made.onBeat })
             },
         )
     }
@@ -519,7 +562,7 @@ private fun ProjectTile(card: ProjectCard, onOpen: () -> Unit, onRename: () -> U
             }
         }
         Spacer(Modifier.height(6.dp))
-        Text(project.name, style = ConcatType.label.copy(fontSize = ConcatType.body.fontSize), color = ConcatColors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Text(project.name, style = ConcatType.label.copy(fontSize = ConcatType.body.fontSize), color = ConcatColors.fg, maxLines = 2, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 2.dp))
         Text(openedLabel(project.openedAt), style = ConcatType.caption, color = ConcatColors.fgDim, modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp))
     }
@@ -532,10 +575,13 @@ private fun openedLabel(openedAt: Long): String {
     return DateUtils.getRelativeTimeSpanString(ms, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
 }
 
+/** What sets a project's default name apart from the others: when it was made. */
+fun datedName(): String = SimpleDateFormat("MMM d HH.mm", Locale.getDefault()).format(Date())
+
 @Composable
 private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect) -> Unit) {
     // A name of its own by default: a second "Untitled" would be refused as a folder that exists.
-    val initial = stringResource(R.string.phoneProjects_defaultName, SimpleDateFormat("MMM d HH.mm", Locale.getDefault()).format(Date()))
+    val initial = stringResource(R.string.phoneProjects_defaultName, datedName())
     val untitled = stringResource(R.string.phoneProjects_untitled)
     var name by remember { mutableStateOf(initial) }
     var aspect by remember { mutableStateOf(Aspect.Portrait) }

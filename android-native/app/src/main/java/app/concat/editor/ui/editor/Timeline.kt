@@ -57,6 +57,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipKind
+import app.concat.editor.api.Beat
+import app.concat.editor.api.Beats
 import app.concat.editor.api.ProjectView
 import app.concat.editor.media.MediaCache
 import app.concat.editor.media.StripKey
@@ -173,6 +175,8 @@ fun Timeline(
     onCover: () -> Unit,
     modifier: Modifier = Modifier,
     cover: ImageBitmap? = null,
+    /** The beats known of each file, by its id: marked on the clips that play it, and snapped to. */
+    beats: Map<String, Beats> = emptyMap(),
 ) {
     var pxPerSecond by remember { mutableFloatStateOf(0f) }
     var drag by remember { mutableStateOf<DragPreview?>(null) }
@@ -189,6 +193,10 @@ fun Timeline(
         addMedia = stringResource(R.string.phoneTimeline_addMedia),
     )
     val currentView by rememberUpdatedState(view)
+    val marks = remember(view, beats) {
+        if (beats.isEmpty()) emptyMap() else view.clips.filter { it.kind == ClipKind.Audio }.mapNotNull { clip -> beats[clip.mediaId]?.of(clip)?.let { clip.id to it } }.toMap()
+    }
+    val currentMarks by rememberUpdatedState(marks)
     val currentPosition by rememberUpdatedState(position)
     val currentSelected by rememberUpdatedState(selected)
     val scrub by rememberUpdatedState(onScrub)
@@ -242,6 +250,7 @@ fun Timeline(
                         if (clip.id == exclude) continue
                         points += clip.start
                         points += clip.end
+                        currentMarks[clip.id]?.let { on -> legible(on, scale, MARK_GAP.toPx()).forEach { points += it.time } }
                     }
                     var best: Pair<Double, Int>? = null
                     var bestDistance = snapPx / scale.toDouble()
@@ -481,6 +490,7 @@ fun Timeline(
                         measurer, glyphs, media, projectPath, view, clip, x(clip.start), x(clip.end), row,
                         alpha = if (beingMoved) 0.3f else 1f,
                     )
+                    if (!beingMoved) marks[clip.id]?.let { on -> drawBeats(legible(on, scale, MARK_GAP.toPx()), row, ::x) }
                 }
             }
             if (main != null) drawMainExtras(measurer, words, glyphs, media, view, main, selected, cover, ::x)
@@ -537,6 +547,29 @@ private val RULER = Dimens.ruler
 private val SOUND_LANE = 40.dp
 private val HANDLE = 14.dp
 private val LANE_GAP = 6.dp
+
+/** The least room between two beats marked: closer, only the bars are, or nothing. */
+private val MARK_GAP = 7.dp
+
+/** Those of [beats] there is room to mark at [scale] pixels a second. */
+private fun legible(beats: List<Beat>, scale: Float, gap: Float): List<Beat> {
+    fun fits(some: List<Beat>) = some.size > 1 && (some.last().time - some.first().time) / (some.size - 1) * scale >= gap
+    if (fits(beats)) return beats
+    return beats.filter { it.bar }.takeIf(::fits).orEmpty()
+}
+
+/** A song's beats along the foot of its clip, the bars taller. */
+private fun DrawScope.drawBeats(beats: List<Beat>, row: LaneRow, x: (Double) -> Float) {
+    for (beat in beats) {
+        val at = x(beat.time)
+        if (at < 0f || at > size.width) continue
+        val tall = (if (beat.bar) 11 else 5).dp.toPx()
+        drawLine(
+            if (beat.bar) ConcatColors.accent else Color.White.copy(alpha = 0.7f),
+            Offset(at, row.bottom - 1.dp.toPx() - tall), Offset(at, row.bottom - 1.dp.toPx()), strokeWidth = 1.5.dp.toPx(),
+        )
+    }
+}
 
 private enum class Outcome { Tap, Pan, LongPress }
 

@@ -90,17 +90,29 @@ pub fn cut(frame: &mut Frame, mask: &Mask, mapping: &Mapping) {
         1
     };
     let rows_per = height.div_ceil(workers);
+    // A crop and a flip move the columns and the rows each on their own, so
+    // where a column falls in the mask is worked out once, not every row: a
+    // phone does this to every frame it plays.
+    let columns: Vec<(usize, usize, f32)> = (0..width)
+        .map(|x| {
+            let (u, _) = mapping.source_of((x as f32 + 0.5) / width as f32, 0.5);
+            mask.column_at(u)
+        })
+        .collect();
+    let columns = &columns;
     std::thread::scope(|scope| {
         for (chunk, band) in pixels.chunks_mut(rows_per * row_bytes).enumerate() {
             let first_row = chunk * rows_per;
             scope.spawn(move || {
+                let mut line = vec![0f32; mask.width() as usize];
                 for (row_index, row) in band.chunks_exact_mut(row_bytes).enumerate() {
                     let y = (first_row + row_index) as f32 + 0.5;
-                    let fy = y / height as f32;
-                    for (x, pixel) in row.chunks_exact_mut(BYTES_PER_PIXEL).enumerate() {
-                        let fx = (x as f32 + 0.5) / width as f32;
-                        let (u, v) = mapping.source_of(fx, fy);
-                        let keep = mask.sample(u, v);
+                    let (_, v) = mapping.source_of(0.5, y / height as f32);
+                    mask.line_at(v, &mut line);
+                    for (pixel, &(left, right, part)) in
+                        row.chunks_exact_mut(BYTES_PER_PIXEL).zip(columns)
+                    {
+                        let keep = line[left] * (1.0 - part) + line[right] * part;
                         pixel[3] = (f32::from(pixel[3]) * keep + 0.5) as u8;
                     }
                 }
@@ -163,6 +175,29 @@ mod tests {
             }
         }
         mask
+    }
+
+    #[test]
+    fn a_cut_is_the_mask_sampled_at_every_pixel() {
+        let mut mask = Mask::filled(7, 5, 0);
+        for (index, value) in mask.bytes_mut().iter_mut().enumerate() {
+            *value = (index * 37 % 256) as u8;
+        }
+        let mapping = Mapping {
+            crop: [0.1, 0.05, 0.2, 0.0],
+            flip_h: true,
+            flip_v: true,
+        };
+        let mut frame = Frame::black(64, 40);
+        cut(&mut frame, &mask, &mapping);
+        for y in 0..40 {
+            for x in 0..64 {
+                let (u, v) = mapping.source_of((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 40.0);
+                let wanted = 255.0 * mask.sample(u, v);
+                let got = f32::from(alpha(&frame, x, y));
+                assert!((got - wanted).abs() <= 1.0, "{x},{y}: {got} for {wanted}");
+            }
+        }
     }
 
     fn alpha(frame: &Frame, x: usize, y: usize) -> u8 {

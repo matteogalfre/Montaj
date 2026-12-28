@@ -32,6 +32,7 @@
 mod contract;
 mod job;
 pub mod message;
+mod montage;
 #[cfg(test)]
 mod project_close_tests;
 pub mod rpc;
@@ -247,6 +248,8 @@ pub struct Api {
     open: OpenProjects,
     titles: Titles,
     cutouts: Arc<Cutouts>,
+    /// The search for masks [`Request::CutoutFind`] has running.
+    masks: montage::MaskJob,
     stabilizers: Arc<Stabilizers>,
     monitor: Monitor,
     exporter: Exporter,
@@ -318,6 +321,7 @@ impl Api {
             book,
             titles: Titles::new(&dirs),
             cutouts: Arc::new(Cutouts::new(&dirs.data)),
+            masks: montage::MaskJob::default(),
             stabilizers: Arc::new(Stabilizers::new()),
             monitor: Monitor::new(),
             exporter: Exporter::new(),
@@ -644,6 +648,25 @@ impl Api {
                 self.cancel_reverse(&job)?;
                 Ok(Reply::Done(Done {}))
             }
+            Request::BeatsFind { path, media_id } => {
+                Ok(Reply::Started(self.find_beats(&path, &media_id)?))
+            }
+            Request::BeatsCut {
+                path,
+                clip_id,
+                marks,
+            } => view(self.cut_on_beats(&path, &clip_id, marks)?),
+            Request::BeatsArrange {
+                path,
+                clip_id,
+                marks,
+                fit,
+            } => view(self.arrange_on_beats(&path, &clip_id, marks, fit)?),
+            Request::CutoutFind { path } => Ok(Reply::Started(self.find_masks(&path)?)),
+            Request::CutoutCancel { job } => {
+                self.cancel_masks(&job)?;
+                Ok(Reply::Done(Done {}))
+            }
             Request::ExportCancel { job } => {
                 self.cancel(&job)?;
                 Ok(Reply::Done(Done {}))
@@ -785,7 +808,20 @@ impl Api {
 
     /// [`Request::ProjectSave`].
     pub fn save(&mut self, path: &str, name: Option<&str>) -> Result<(), ApiError> {
-        self.session_mut(path)?.save(name).map_err(ApiError::failed)
+        let session = self.session_mut(path)?;
+        session.save(name).map_err(ApiError::failed)?;
+        let (path, called) = (session.path().to_owned(), session.name().to_owned());
+        // The list of recent projects keeps names of its own: without this
+        // a renamed project, or the copy of one, went on under its old name
+        // there until it was next opened.
+        let listed = projects::list(&self.dirs.config)
+            .into_iter()
+            .find(|entry| entry.path == path && entry.name != called);
+        if let Some(mut entry) = listed {
+            entry.name = called;
+            let _ = projects::remember(&self.dirs.config, &entry);
+        }
+        Ok(())
     }
 
     /// [`Request::EditApply`].
@@ -1186,6 +1222,7 @@ impl Api {
                         settings.canvas.a,
                     ],
                     nearest: false,
+                    read_for: None,
                 },
             )
             .map_err(ApiError::failed)?;
@@ -1988,13 +2025,25 @@ fn filmstrip(
     count: u32,
     height: u32,
 ) -> Result<Picture, ApiError> {
-    let strip = media::filmstrip_between(
-        file,
-        from.unwrap_or(0.0),
-        to.unwrap_or(f64::INFINITY),
-        count,
-        height,
-    )
+    // From the file's light copy where it has one: a phone's tiles are cut
+    // from 4K footage otherwise, each one a decode on its processor.
+    let light = concat_host::scheduler()
+        .pool()
+        .copy_of(std::path::Path::new(file))
+        .filter(|copy| copy.is_file());
+    let read = light
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .unwrap_or(file);
+    let strip = media::behind_the_picture(|| {
+        media::filmstrip_between(
+            read,
+            from.unwrap_or(0.0),
+            to.unwrap_or(f64::INFINITY),
+            count,
+            height,
+        )
+    })
     .map_err(ApiError::failed)?;
     let mut png = Vec::new();
     encode_png(&mut png, strip.width(), strip.height(), strip.pixels())
@@ -2836,7 +2885,7 @@ mod tests {
     }
 
     /// The items of the timeline showing, in order of their starts.
-    fn clips(api: &Api, path: &str) -> Vec<(ItemId, dm::Item)> {
+    pub(crate) fn clips(api: &Api, path: &str) -> Vec<(ItemId, dm::Item)> {
         let document = doc(api, path);
         let mut out: Vec<(ItemId, dm::Item)> = document
             .items
@@ -2858,7 +2907,7 @@ mod tests {
     /// An API whose config and data live in a scratch folder that goes
     /// away with the test, and whose events pile up where a test can read
     /// them.
-    fn api() -> (Api, tempfile::TempDir, Arc<Mutex<Vec<Event>>>) {
+    pub(crate) fn api() -> (Api, tempfile::TempDir, Arc<Mutex<Vec<Event>>>) {
         let scratch = tempfile::tempdir().expect("scratch");
         let dirs = AppDirs {
             config: scratch.path().join("config"),
@@ -2873,21 +2922,21 @@ mod tests {
         (api, scratch, events)
     }
 
-    fn ok(response: Response) -> Reply {
+    pub(crate) fn ok(response: Response) -> Reply {
         match response {
             Response::Result(reply) => reply,
             Response::Error(error) => panic!("refused: {error}"),
         }
     }
 
-    fn err(response: Response) -> ApiError {
+    pub(crate) fn err(response: Response) -> ApiError {
         match response {
             Response::Result(_) => panic!("worked, unexpectedly"),
             Response::Error(error) => error,
         }
     }
 
-    fn view(reply: Reply) -> EditorView {
+    pub(crate) fn view(reply: Reply) -> EditorView {
         match reply {
             Reply::View(view) => *view,
             _ => panic!("not a view"),
@@ -2914,7 +2963,7 @@ mod tests {
     }
 
     /// A project named `name` under the scratch folder, open.
-    fn project(api: &mut Api, scratch: &tempfile::TempDir, name: &str) -> String {
+    pub(crate) fn project(api: &mut Api, scratch: &tempfile::TempDir, name: &str) -> String {
         let location = scratch.path().to_string_lossy().into_owned();
         ok(api.dispatch(Request::ProjectCreate {
             location: location.clone(),
@@ -3067,6 +3116,25 @@ mod tests {
         };
         assert_eq!(recents.len(), 1);
         assert_eq!(recents[0].name, "Round trip");
+    }
+
+    /// A project saved under a new name is listed under it at once, not
+    /// only when it is next opened.
+    #[test]
+    fn a_renamed_project_is_listed_under_its_new_name() {
+        let (mut api, scratch, _) = api();
+        let path = project(&mut api, &scratch, "Before");
+        ok(api.dispatch(Request::ProjectSave {
+            path: path.clone(),
+            name: Some(" After ".to_owned()),
+        }));
+        let names = |api: &Api| -> Vec<String> {
+            api.recents().into_iter().map(|entry| entry.name).collect()
+        };
+        assert_eq!(names(&api), ["After"]);
+        // A save that names nothing changes nothing there.
+        ok(api.dispatch(Request::ProjectSave { path, name: None }));
+        assert_eq!(names(&api), ["After"]);
     }
 
     /// A clip's mask over the wire, as a caller writes it: put on through

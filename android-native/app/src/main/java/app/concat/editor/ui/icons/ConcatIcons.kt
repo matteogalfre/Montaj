@@ -114,6 +114,7 @@ object ConcatIcons {
     val Volume: ImageVector by lazy { glyph("volume", Layer(Paint.Stroked, "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z M16 9a5 5 0 0 1 0 6 M19.364 18.364a9 9 0 0 0 0-12.728")) }
     val VolumeOff: ImageVector by lazy { glyph("volume-off", Layer(Paint.Stroked, "M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z M16.5 14.5l5-5 M16.5 9.5l5 5")) }
     val Film: ImageVector by lazy { glyph("film", Layer(Paint.Stroked, "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2Z M7 3v18 M3 7.5h4 M3 12h18 M3 16.5h4 M17 3v18 M17 7.5h4 M17 16.5h4")) }
+    val Cutout: ImageVector by lazy { glyph("cutout", Layer(Paint.Stroked, "M8.5 9a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0 M6 20c0-4 2.5-6 6-6s6 2 6 6 M3 7V5a2 2 0 0 1 2-2h2 M17 3h2a2 2 0 0 1 2 2v2 M3 17v2a2 2 0 0 0 1 1.7 M21 17v2a2 2 0 0 1-1 1.7")) }
     val Music: ImageVector by lazy { glyph("music", Layer(Paint.Stroked, "M9 18V5l12-2v13 M3 18a3 3 0 1 0 6 0a3 3 0 1 0 -6 0 M15 16a3 3 0 1 0 6 0a3 3 0 1 0 -6 0")) }
     val Image: ImageVector by lazy { glyph("image", Layer(Paint.Stroked, "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2Z M7 9a2 2 0 1 0 4 0a2 2 0 1 0 -4 0 M21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21")) }
     val Transition: ImageVector by lazy { glyph("transition", Layer(Paint.Stroked, "M8 9a7 7 0 1 0 14 0a7 7 0 1 0 -14 0 M2 15a7 7 0 1 0 14 0a7 7 0 1 0 -14 0")) }
@@ -232,6 +233,7 @@ object ConcatIcons {
             "volume" to Volume,
             "volume-off" to VolumeOff,
             "film" to Film,
+            "cutout" to Cutout,
             "music" to Music,
             "image" to Image,
             "transition" to Transition,

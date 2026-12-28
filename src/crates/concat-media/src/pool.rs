@@ -124,6 +124,10 @@ pub struct FrameRequest {
     /// go straight to the GPU. Only with `any_size`, since a fit here is
     /// FFmpeg on eight bits. See [`DecodeOptions::deep`].
     pub deep: bool,
+    /// Read the file's light copy where it has one; see
+    /// [`ReaderPool::adopt_copy`]. Only a phone's preview asks: an export
+    /// never does.
+    pub light: bool,
 }
 
 impl FrameRequest {
@@ -141,7 +145,14 @@ impl FrameRequest {
             range: None,
             any_size: false,
             deep: false,
+            light: false,
         }
+    }
+
+    /// Reads the light copy where there is one. See [`FrameRequest::light`].
+    pub fn from_light_copy(mut self, light: bool) -> Self {
+        self.light = light;
+        self
     }
 
     /// Reads the file as `range`, whatever it says. See
@@ -220,6 +231,34 @@ struct SourceKey {
     /// (see [`DecodeOptions::deep`]) - a different picture from the
     /// tone-mapped eight bits.
     deep: bool,
+    /// Drawn by the graphics chip where it can be, for a phone's preview;
+    /// see [`DecodeOptions::direct`]. An export's frame is never one.
+    direct: bool,
+}
+
+impl SourceKey {
+    /// The readers that can serve this frame. One that is drawn direct
+    /// takes any size without opening again (see [`Reader::resize`]), so
+    /// its size is no part of who it is: a zoom would otherwise open the
+    /// file anew at every step of it.
+    fn reader(&self, keyframes: bool) -> ReaderKey {
+        let (width, height) = if self.direct {
+            (0, 0)
+        } else {
+            (self.width, self.height)
+        };
+        (
+            self.path.clone(),
+            width,
+            height,
+            None,
+            None,
+            self.range,
+            self.deep,
+            self.direct,
+            keyframes,
+        )
+    }
 }
 
 /// A treated frame's identity: the source frame and what was done to it.
@@ -399,6 +438,21 @@ fn level_for(source: (u32, u32), cover: (u32, u32)) -> (u32, u32) {
     (width, height)
 }
 
+/// The level a phone's preview is drawn at: the source in sixteenths, as
+/// few as cover `cover` on both sides. The graphics chip shrinks to any
+/// size for the same price, and every pixel past what is shown is one to
+/// read back and send up again: a 1080p-wide preview of 4K footage is drawn
+/// from 1200x674, where halving would stop at 1920x1080 - 60 pictures a
+/// second against 48 on a Galaxy S24+. A picture that comes through memory
+/// after all is scaled there, as it would be to a halving.
+fn fine_level_for(source: (u32, u32), cover: (u32, u32)) -> (u32, u32) {
+    let parts = |source: u32, cover: u32| (cover.saturating_mul(16)).div_ceil(source.max(1));
+    let part = parts(source.0, cover.0)
+        .max(parts(source.1, cover.1))
+        .clamp(1, 16);
+    even(source.0 * part / 16, source.1 * part / 16)
+}
+
 /// One warm reader: a decoder plus where its *next* frame will land.
 struct Reader {
     decoder: Decoder,
@@ -421,6 +475,7 @@ impl Reader {
         pre: Option<&str>,
         range: Option<ColorRange>,
         deep: bool,
+        direct: bool,
         rate: FrameRate,
         still: bool,
         index: i64,
@@ -440,6 +495,7 @@ impl Reader {
             .scaled_to(width, height)
             .in_range(range)
             .deep(deep)
+            .direct(direct)
             .threaded(reader_threads());
         if keyframes {
             options = options.nearest_keyframes();
@@ -487,16 +543,40 @@ impl Reader {
         Ok(Some((index, Arc::new(frame), true)))
     }
 
+    /// Hands out frames `width` by `height` from here on. Those it holds
+    /// already are fitted, so that a reader in the middle of a zoom goes on
+    /// from where it stands.
+    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.decoder.resize(width, height) {
+            return Ok(());
+        }
+        for (_, frame) in [&mut self.last, &mut self.ahead].into_iter().flatten() {
+            *frame = Arc::new(crate::treat::fit(frame, None, width, height, None)?);
+        }
+        Ok(())
+    }
+
     fn seek(&mut self, rate: FrameRate, index: i64) -> Result<()> {
         self.seek_at(rate.time_of_frame(index))
     }
 
     fn seek_at(&mut self, at: Rational) -> Result<()> {
         self.decoder.seek(at)?;
+        self.moved();
+        Ok(())
+    }
+
+    /// Goes to the keyframe at or before `at`.
+    fn seek_keyframe(&mut self, at: Rational) -> Result<()> {
+        self.decoder.seek_keyframe(at)?;
+        self.moved();
+        Ok(())
+    }
+
+    fn moved(&mut self) {
         self.next_index = i64::MIN;
         self.last = None;
         self.ahead = None;
-        Ok(())
     }
 
     /// The frame on screen at `target` when no frame has that index: the
@@ -563,7 +643,12 @@ type ReaderKey = (
     Option<ColorRange>,
     bool,
     bool,
+    bool,
 );
+
+/// The size in the key of the reader [`ReaderPool::fill_towards`] keeps to
+/// itself. A phone's readers have none there; see [`SourceKey::reader`].
+const FILLING: (u32, u32) = (1, 1);
 
 /// One warm reader as the pool sees it, without taking the reader's lock.
 struct Warm {
@@ -673,6 +758,33 @@ impl Readers {
         Some(reader)
     }
 
+    /// The reader of `key` last asked for, wherever it stands: a scrub's,
+    /// which seeks each time and leaves the others where they are. Not one
+    /// kept for a coming cut.
+    fn claim_any(&mut self, key: &ReaderKey) -> Option<Arc<Mutex<Reader>>> {
+        let at = self
+            .warm
+            .iter()
+            .rposition(|warm| &warm.key == key && !warm.is_kept())?;
+        let mut warm = self.warm.remove(at);
+        warm.touched = std::time::Instant::now();
+        let reader = Arc::clone(&warm.reader);
+        self.warm.push(warm);
+        Some(reader)
+    }
+
+    /// Says where `reader` was taken by a caller that chose the frame only
+    /// once it was there.
+    fn stands(&mut self, reader: &Arc<Mutex<Reader>>, index: i64) {
+        if let Some(warm) = self
+            .warm
+            .iter_mut()
+            .find(|warm| Arc::ptr_eq(&warm.reader, reader))
+        {
+            warm.aim = index;
+        }
+    }
+
     /// A free reader of `key` for a cut to `target` that is still to come,
     /// kept for it from here on. Never one that is playing, however near:
     /// it will have gone past by the cut, and a roll would hold its lock
@@ -703,6 +815,28 @@ impl Readers {
         Ahead::Reader(reader)
     }
 
+    /// Takes out the coldest idle readers on a phone's chip that one more
+    /// would leave past [`IDLE_MEDIACODEC_READERS`]. Never one that is
+    /// playing or kept for a cut: more layers than that at once each keep
+    /// theirs. The caller lets them go outside the lock, since closing one
+    /// takes the chip a few pictures' time.
+    fn spare_chip(&mut self) -> Vec<Warm> {
+        let mut spared = Vec::new();
+        while self.warm.iter().filter(|warm| warm.key.7).count()
+            >= crate::hardware::IDLE_MEDIACODEC_READERS
+        {
+            let Some(at) = self
+                .warm
+                .iter()
+                .position(|warm| warm.key.7 && warm.is_free())
+            else {
+                break;
+            };
+            spared.push(self.warm.remove(at));
+        }
+        spared
+    }
+
     /// Makes room for one more reader: the coldest go, those kept for a
     /// coming cut after the rest.
     fn make_room(&mut self) {
@@ -714,6 +848,17 @@ impl Readers {
                 .unwrap_or(0);
             self.warm.remove(at);
         }
+    }
+}
+
+/// Closes readers on a thread of its own: the caller has a picture to show.
+fn let_go(readers: Vec<Warm>) {
+    if readers.is_empty() {
+        return;
+    }
+    let closing = std::thread::Builder::new().name("close-readers".to_owned());
+    if let Err(error) = closing.spawn(move || drop(readers)) {
+        log::debug!("idle readers closed in place: {error}");
     }
 }
 
@@ -789,6 +934,9 @@ pub struct ReaderPool {
     /// Titles held as the part of their canvas that has ink; see
     /// [`ReaderPool::hold_sparse`]. Kept by bytes, newest last.
     sparse: Mutex<HeldSparse>,
+    /// The light copy of each file that has one; see
+    /// [`ReaderPool::adopt_copy`].
+    copies: Mutex<HashMap<PathBuf, PathBuf>>,
     /// What a decoded frame of each file has cost a reader walking to an
     /// exact frame, in seconds, seek included: a running average, which
     /// [`ReaderPool::frame_nearest`] weighs a walk by.
@@ -797,12 +945,39 @@ pub struct ReaderPool {
     /// How many readers each way of decoding opened; see
     /// [`ReaderPool::readers_opened`].
     ways: Mutex<std::collections::BTreeMap<String, u64>>,
+    /// The frames phone previews are waiting for this moment, by file: what
+    /// a walk to a later one stops at; see [`ReaderPool::next_wanted`].
+    wanted: Mutex<Vec<(PathBuf, i64)>>,
+}
+
+/// One entry of [`ReaderPool::wanted`], gone when the wait is over.
+struct Waiting<'a> {
+    wanted: &'a Mutex<Vec<(PathBuf, i64)>>,
+    entry: (PathBuf, i64),
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut wanted) = self.wanted.lock()
+            && let Some(at) = wanted.iter().position(|entry| *entry == self.entry)
+        {
+            wanted.swap_remove(at);
+        }
+    }
 }
 
 /// How long a scrub may wait for the exact frame before it is shown the
 /// nearest one at hand instead: about three of a pointer's reports. A walk
 /// expected to take longer gives way; see [`ReaderPool::frame_nearest`].
 const SCRUB_BUDGET: f64 = 0.05;
+
+/// How many frames ahead a phone's reader rolls to the exact one under a
+/// finger: at 180 passed over a second, about what a keyframe takes to
+/// come, which is all there is to show instead.
+const DRAWN_ROLL: i64 = 12;
+
+/// Pictures a second [`ReaderPool::fill_towards`] draws.
+const FILLED_A_SECOND: f64 = 15.0;
 
 /// The stills held in memory, and the order they came in.
 type HeldStills = (
@@ -896,9 +1071,11 @@ impl ReaderPool {
             facts: Mutex::new(HashMap::new()),
             memory: Mutex::new((HashMap::new(), std::collections::VecDeque::new())),
             sparse: Mutex::new((HashMap::new(), std::collections::VecDeque::new(), 0)),
+            copies: Mutex::new(HashMap::new()),
             pace: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             ways: Mutex::new(std::collections::BTreeMap::new()),
+            wanted: Mutex::new(Vec::new()),
         }
     }
 
@@ -1073,6 +1250,52 @@ impl ReaderPool {
         Some(crate::treat::treat_to(&source, width, height, chain))
     }
 
+    /// Makes `copy` the file read for `original` by every request that asks
+    /// for a light copy: a smaller picture, the same frames at the same
+    /// instants. Cached under its own name, so the original's frames stay.
+    pub fn adopt_copy(&self, original: &Path, copy: PathBuf) {
+        if let Ok(mut copies) = self.copies.lock() {
+            copies.insert(original.to_path_buf(), copy);
+        }
+    }
+
+    /// The light copy adopted for `original`, if one was.
+    pub fn copy_of(&self, original: &Path) -> Option<PathBuf> {
+        self.copies.lock().ok()?.get(original).cloned()
+    }
+
+    /// The file a request reads, and its facts: the light copy when the
+    /// request asks for it and the file has one, the file itself otherwise.
+    /// A copy that cannot be read is forgotten and the original read: a
+    /// stand-in that has gone is not a missing picture.
+    fn file_for(&self, request: &FrameRequest) -> Result<(PathBuf, Arc<MediaFacts>)> {
+        if request.light
+            && !request.still
+            && let Some(copy) = self.copy_of(&request.path)
+        {
+            // Looked for on disk each time: its facts outlive the file, and
+            // a project deleted takes its copies with it.
+            let facts = copy.is_file().then(|| self.facts_for(&copy, false));
+            match facts {
+                Some(Ok(facts)) => return Ok((copy, facts)),
+                gone => {
+                    let why = gone.and_then(Result::err);
+                    log::warn!(
+                        "{}: its light copy {} does not read ({}); reading the original",
+                        request.path.display(),
+                        copy.display(),
+                        why.map_or_else(|| "it is gone".to_owned(), |error| error.to_string())
+                    );
+                    if let Ok(mut copies) = self.copies.lock() {
+                        copies.remove(&request.path);
+                    }
+                }
+            }
+        }
+        let facts = self.facts_for(&request.path, request.still)?;
+        Ok((request.path.clone(), facts))
+    }
+
     /// Drops every cached frame cut from `path` and its probed facts: for
     /// a file that changed on disk.
     pub fn forget(&self, path: &Path) {
@@ -1146,8 +1369,11 @@ impl ReaderPool {
     /// the request.
     fn locate(&self, request: &FrameRequest) -> Result<(Arc<MediaFacts>, SourceKey)> {
         Self::count(&self.counters.asked);
-        let facts = self.facts_for(&request.path, request.still)?;
+        let (path, facts) = self.file_for(request)?;
         let index = facts.index_at(request.time);
+        // A light copy is read as it is tagged: it was written from the
+        // picture as the original's own tag has it.
+        let range = (path == request.path).then_some(request.range).flatten();
         // A still is cut to the size asked for: one decode, kept, and the
         // levels of a photograph are not worth a photograph's worth of
         // memory each. The size asked for, not the cover: the cover is the
@@ -1157,6 +1383,7 @@ impl ReaderPool {
         // knows the picture's shape from its model and asks for the fitted
         // size; a video's levels keep the source's shape on their own.
         let (width, height) = match facts.size {
+            Some(size) if !facts.still && request.light => fine_level_for(size, request.cover),
             Some(size) if !facts.still => level_for(size, request.cover),
             _ if facts.still => even(request.size.0, request.size.1),
             _ => even(request.cover.0, request.cover.1),
@@ -1168,12 +1395,13 @@ impl ReaderPool {
         Ok((
             facts,
             SourceKey {
-                path: request.path.clone(),
+                path,
                 width,
                 height,
                 index,
-                range: request.range,
+                range,
                 deep,
+                direct: request.light,
             },
         ))
     }
@@ -1196,6 +1424,7 @@ impl ReaderPool {
     /// frame's identity uploads it once.
     pub fn frame(&self, request: &FrameRequest) -> Result<Arc<Frame>> {
         let (facts, source_key) = self.locate(request)?;
+        let _waiting = source_key.direct.then(|| self.wait_for(&source_key));
         let (width, height) = request.size;
         let plain = request.pre.is_none()
             && request.chain.is_none()
@@ -1276,16 +1505,7 @@ impl ReaderPool {
         // on light footage, or on a slow drag, that is a few frames, and
         // the picture under the pointer is the one to show.
         let walk = {
-            let exact = (
-                key.path.clone(),
-                key.width,
-                key.height,
-                None,
-                None,
-                key.range,
-                key.deep,
-                false,
-            );
+            let exact = key.reader(false);
             let roll = self
                 .readers
                 .lock()
@@ -1299,9 +1519,21 @@ impl ReaderPool {
             .lock()
             .ok()
             .and_then(|pace| pace.get(&key.path).copied());
-        if let (Some(walk), Some(per)) = (walk, per)
-            && walk as f64 * per <= SCRUB_BUDGET
-        {
+        // What a phone's chips pass over they do not draw, and the average
+        // says little of a walk: it is counted in frames there.
+        let short = match (walk, per) {
+            (Some(_), _) if key.direct => {
+                let roll = self
+                    .readers
+                    .lock()
+                    .ok()
+                    .and_then(|readers| readers.roll(&key.reader(false), target));
+                roll.is_some_and(|roll| roll <= DRAWN_ROLL)
+            }
+            (Some(walk), Some(per)) => walk as f64 * per <= SCRUB_BUDGET,
+            _ => false,
+        };
+        if short {
             return self.serve(request, &facts, key, true);
         }
         // How far a cached frame may be and still beat decoding a keyframe;
@@ -1316,7 +1548,7 @@ impl ReaderPool {
         .unwrap_or_else(|| rate.fps().ceil().max(1));
         if let Ok(cache) = self.sources.lock() {
             let mut near = key.clone();
-            for step in 1..reach {
+            for step in 1..=reach {
                 for index in [target - step, target + step] {
                     near.index = index;
                     if index >= 0 && cache.holds(&near) {
@@ -1362,14 +1594,21 @@ impl ReaderPool {
         key: &SourceKey,
         seek: Rational,
     ) -> Result<(i64, Arc<Frame>)> {
+        if key.direct
+            && let Some(found) = self.keyframe_drawn(facts, key, seek)?
+        {
+            return Ok(found);
+        }
         let path = key.path.as_path();
         let aim = facts.rate.frame_at(seek);
         let shared = self.reader(
-            path, key.width, key.height, None, None, key.range, key.deep, facts, aim, true,
+            path, key.width, key.height, None, None, key.range, key.deep, key.direct, facts, aim,
+            true,
         )?;
         let mut reader = shared.lock().map_err(|_| crate::error::Error::NoFrame {
             path: path.to_path_buf(),
         })?;
+        reader.resize(key.width, key.height)?;
         reader.seek_at(seek)?;
         let (index, frame, fresh) =
             reader
@@ -1466,6 +1705,7 @@ impl ReaderPool {
             index,
             range,
             deep: deep && chain.is_none() && pre.is_none(),
+            direct: false,
         };
         if chain.is_none() && pre.is_none() {
             return self.source_frame(&facts, &source_key);
@@ -1496,7 +1736,7 @@ impl ReaderPool {
             return Ok(frame);
         }
         let shared = self.reader(
-            path, width, height, chain, pre, range, false, &facts, index, false,
+            path, width, height, chain, pre, range, false, false, &facts, index, false,
         )?;
         let mut reader = shared.lock().map_err(|_| crate::error::Error::NoFrame {
             path: path.to_path_buf(),
@@ -1512,7 +1752,7 @@ impl ReaderPool {
             key.source.index = at;
             self.remember_treated(key, frame);
         };
-        self.pull(&mut reader, &facts, index, &remember)?
+        self.pull(&mut reader, &facts, index, None, &remember)?
             .ok_or_else(|| crate::error::Error::NoFrame {
                 path: path.to_path_buf(),
             })
@@ -1533,7 +1773,8 @@ impl ReaderPool {
             return Ok(frame);
         }
         let shared = self.reader(
-            path, key.width, key.height, None, None, key.range, key.deep, facts, key.index, false,
+            path, key.width, key.height, None, None, key.range, key.deep, key.direct, facts,
+            key.index, false,
         )?;
         self.read_source(&shared, facts, key, false)
     }
@@ -1571,16 +1812,7 @@ impl ReaderPool {
         if facts.still || covered() {
             return Ok(true);
         }
-        let reader_key: ReaderKey = (
-            key.path.clone(),
-            key.width,
-            key.height,
-            None,
-            None,
-            key.range,
-            key.deep,
-            false,
-        );
+        let reader_key = key.reader(false);
         let poisoned = || crate::error::Error::NoFrame {
             path: key.path.clone(),
         };
@@ -1593,6 +1825,10 @@ impl ReaderPool {
             Ahead::Reader(reader) => reader,
             Ahead::Later => return Ok(false),
             Ahead::Open => {
+                if key.direct {
+                    let spared = self.readers.lock().map_err(|_| poisoned())?.spare_chip();
+                    let_go(spared);
+                }
                 let reader = Reader::open(
                     &key.path,
                     key.width,
@@ -1601,6 +1837,7 @@ impl ReaderPool {
                     None,
                     key.range,
                     key.deep,
+                    key.direct,
                     facts.rate,
                     facts.still,
                     key.index,
@@ -1629,6 +1866,9 @@ impl ReaderPool {
         if let Ok(mut ways) = self.ways.lock() {
             let decoder = &reader.decoder;
             let way = match decoder.hardware() {
+                Some(_) if decoder.is_direct() => {
+                    format!("{} to the graphics chip", decoder.codec_name())
+                }
                 Some(device) => format!("{} on {}", decoder.codec_name(), device.label()),
                 None => format!("{} in software", decoder.codec_name()),
             };
@@ -1656,6 +1896,7 @@ impl ReaderPool {
             Self::count(&self.counters.source_hits);
             return Ok(frame);
         }
+        reader.resize(key.width, key.height)?;
         let passed = std::cell::Cell::new(0_u32);
         let remember = |at: i64, frame: Arc<Frame>| {
             passed.set(passed.get() + 1);
@@ -1666,13 +1907,20 @@ impl ReaderPool {
         // A frame the reader stands on was decoded before now, and says
         // nothing of what a walk costs.
         let stood = reader.last.as_ref().is_some_and(|(at, _)| *at == key.index);
+        let from = reader.next_index;
         let begun = std::time::Instant::now();
-        let found = self.pull(&mut reader, facts, key.index, &remember)?;
+        let skips = key.direct.then_some(path);
+        let found = self.pull(&mut reader, facts, key.index, skips, &remember)?;
         if !stood
             && passed.get() > 0
             && let Ok(mut pace) = self.pace.lock()
         {
-            let per = begun.elapsed().as_secs_f64() / f64::from(passed.get());
+            // Frames passed over undrawn were walked too.
+            let rolled = match plan_access((from != i64::MIN).then_some(from), key.index) {
+                Access::Roll(frames) if skips.is_some() => frames as f64 + 1.0,
+                _ => 0.0,
+            };
+            let per = begun.elapsed().as_secs_f64() / f64::from(passed.get()).max(rolled);
             pace.entry(path.to_path_buf())
                 .and_modify(|average| *average += (per - *average) * 0.3)
                 .or_insert(per);
@@ -1682,15 +1930,185 @@ impl ReaderPool {
         })
     }
 
+    /// [`ReaderPool::keyframe`] from a phone's chips, by the reader that
+    /// walks to exact frames: twice as soon as the processor has a 4K one,
+    /// and the exact frame, asked for once the finger rests, is a walk from
+    /// there with no seek. `None` when the file is not drawn that way: its
+    /// decoder holds pictures back, and the reader of keyframes alone is
+    /// the quicker one.
+    fn keyframe_drawn(
+        &self,
+        facts: &MediaFacts,
+        key: &SourceKey,
+        seek: Rational,
+    ) -> Result<Option<(i64, Arc<Frame>)>> {
+        let poisoned = || crate::error::Error::NoFrame {
+            path: key.path.clone(),
+        };
+        let warm = self
+            .readers
+            .lock()
+            .map_err(|_| poisoned())?
+            .claim_any(&key.reader(false));
+        let shared = match warm {
+            Some(reader) => reader,
+            None => self.reader(
+                &key.path,
+                key.width,
+                key.height,
+                None,
+                None,
+                key.range,
+                key.deep,
+                key.direct,
+                facts,
+                facts.rate.frame_at(seek),
+                false,
+            )?,
+        };
+        let mut reader = shared.lock().map_err(|_| poisoned())?;
+        if !reader.decoder.is_direct() {
+            return Ok(None);
+        }
+        reader.resize(key.width, key.height)?;
+        reader.seek_keyframe(seek)?;
+        let Some((index, frame, _)) = reader.next_frame(facts.rate)? else {
+            return Ok(None);
+        };
+        reader.last = Some((index, Arc::clone(&frame)));
+        drop(reader);
+        Self::count(&self.counters.decoded);
+        if let Ok(mut readers) = self.readers.lock() {
+            readers.stands(&shared, index);
+        }
+        Ok(Some((index, frame)))
+    }
+
+    /// Draws some pictures a second of what a finger on the timeline is
+    /// dragged towards from `request`: a decoder only goes forward, so each
+    /// step back was a walk from the keyframe before it, a quick drag
+    /// forward outran it, and between keyframes a second apart there was
+    /// nothing nearer to show. The group of pictures `request` is in first,
+    /// then the next one that way.
+    ///
+    /// `goes_on` is asked before each picture whether those between two
+    /// instants of the file are still of use. Whether there was any to
+    /// draw; nothing for a file that is not drawn by a phone's chips.
+    pub fn fill_towards(
+        &self,
+        request: &FrameRequest,
+        forward: bool,
+        goes_on: &dyn Fn(Rational, Rational) -> bool,
+    ) -> Result<bool> {
+        let (facts, key) = self.locate(request)?;
+        if facts.still || !key.direct {
+            return Ok(false);
+        }
+        let rate = facts.rate;
+        let index_of =
+            |at: Rational| rate.frame_at(at + rate.frame_duration() / Rational::from_int(2));
+        let Some(here) = facts
+            .keyframes
+            .partition_point(|at| index_of(*at) <= key.index)
+            .checked_sub(1)
+        else {
+            return Ok(false);
+        };
+        let groups = if forward {
+            [Some(here), Some(here + 1)]
+        } else {
+            [Some(here), here.checked_sub(1)]
+        };
+        let step = ((rate.fps().as_f64() / FILLED_A_SECOND).round() as usize).max(1);
+        for group in groups.into_iter().flatten() {
+            let Some(from) = facts.keyframes.get(group).copied() else {
+                continue;
+            };
+            let first = index_of(from).max(0);
+            let last = match (facts.keyframes.get(group + 1), facts.frames) {
+                (Some(next), _) => index_of(*next) - 1,
+                (None, Some(frames)) => frames - 1,
+                (None, None) => key.index,
+            };
+            // Of the group it is in, the side the finger goes to.
+            let wanted = match (group == here, forward) {
+                (true, true) => key.index..=last,
+                (true, false) => first..=key.index,
+                (false, _) => first..=last,
+            };
+            let missing: Vec<i64> = {
+                let Ok(cache) = self.sources.lock() else {
+                    return Ok(false);
+                };
+                let mut at = key.clone();
+                (first..=last)
+                    .step_by(step)
+                    .filter(|index| {
+                        at.index = *index;
+                        wanted.contains(index) && !cache.holds(&at)
+                    })
+                    .collect()
+            };
+            let Some(start) = missing.first() else {
+                continue;
+            };
+            // A reader of its own: the scrub's is sent elsewhere meanwhile.
+            let mut own = key.reader(false);
+            (own.1, own.2) = FILLING;
+            let shared = self.reader_as(own, &key, &facts, *start)?;
+            for index in missing {
+                if !goes_on(from, rate.time_of_frame(last + 1)) {
+                    break;
+                }
+                let mut at = key.clone();
+                at.index = index;
+                self.read_source(&shared, &facts, &at, false)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Says that `key`'s frame is being waited for, for as long as what it
+    /// gives back is held.
+    fn wait_for(&self, key: &SourceKey) -> Waiting<'_> {
+        let entry = (key.path.clone(), key.index);
+        if let Ok(mut wanted) = self.wanted.lock() {
+            wanted.push(entry.clone());
+        }
+        Waiting {
+            wanted: &self.wanted,
+            entry,
+        }
+    }
+
+    /// The first frame of `path` from `from` on that somebody waits for, on
+    /// the way to `target`. A phone's reader draws those alone: 60 frames a
+    /// second of footage in a project of 30 had every other one drawn for
+    /// nothing, and a playhead that had run ahead of its reader was never
+    /// caught, since the chips draw 60 a second and pass over 180.
+    fn next_wanted(&self, path: &Path, from: i64, target: i64) -> i64 {
+        self.wanted.lock().map_or(target, |wanted| {
+            wanted
+                .iter()
+                .filter(|(file, at)| file == path && (from..target).contains(at))
+                .map(|(_, at)| *at)
+                .min()
+                .unwrap_or(target)
+        })
+    }
+
     /// Brings `reader` to `target` and returns the frame there, handing
     /// every frame decoded on the way to `remember` under its own index -
-    /// the next scrub over this span is then free. `None` only when the
-    /// file has no decodable picture at all.
+    /// the next scrub over this span is then free. With `skips`, the file's
+    /// own path, frames nobody waits for are passed over undrawn. `None`
+    /// only when the file has no decodable picture at all.
     fn pull(
         &self,
         reader: &mut Reader,
         facts: &MediaFacts,
         target: i64,
+        skips: Option<&Path>,
         remember: &dyn Fn(i64, Arc<Frame>),
     ) -> Result<Option<Arc<Frame>>> {
         let rate = facts.rate;
@@ -1727,7 +2145,20 @@ impl ReaderPool {
         // length of the pause early (#457).
         let mut latest: Option<Arc<Frame>> = None;
         let mut reached = i64::MIN;
-        while let Some((index, frame, fresh)) = reader.next_frame(rate)? {
+        loop {
+            // A reader just sought is on its way to the target already.
+            if let Some(path) = skips
+                && !facts.still
+                && reader.next_index != i64::MIN
+            {
+                let stop = self.next_wanted(path, reader.next_index, target);
+                if stop > reader.next_index {
+                    reader.decoder.skip_to(rate.time_of_frame(stop));
+                }
+            }
+            let Some((index, frame, fresh)) = reader.next_frame(rate)? else {
+                break;
+            };
             if fresh {
                 Self::count(&self.counters.decoded);
                 remember(index, Arc::clone(&frame));
@@ -1855,6 +2286,54 @@ impl ReaderPool {
         Ok(facts)
     }
 
+    /// The reader `own` names, for `key`'s file at `key`'s size: its one, or
+    /// a new one at `target`.
+    fn reader_as(
+        &self,
+        own: ReaderKey,
+        key: &SourceKey,
+        facts: &MediaFacts,
+        target: i64,
+    ) -> Result<Arc<Mutex<Reader>>> {
+        let poisoned = || crate::error::Error::NoFrame {
+            path: key.path.clone(),
+        };
+        let spared = {
+            let mut readers = self.readers.lock().map_err(|_| poisoned())?;
+            if let Some(reader) = readers.claim_any(&own) {
+                return Ok(reader);
+            }
+            readers.spare_chip()
+        };
+        let_go(spared);
+        let reader = Reader::open(
+            &key.path,
+            key.width,
+            key.height,
+            None,
+            None,
+            key.range,
+            key.deep,
+            key.direct,
+            facts.rate,
+            facts.still,
+            target,
+            false,
+        )?;
+        self.note_way(&reader);
+        let opened = Arc::new(Mutex::new(reader));
+        let mut readers = self.readers.lock().map_err(|_| poisoned())?;
+        readers.make_room();
+        readers.warm.push(Warm {
+            key: own,
+            reader: Arc::clone(&opened),
+            aim: target,
+            touched: std::time::Instant::now(),
+            kept: false,
+        });
+        Ok(opened)
+    }
+
     /// The warm reader for this identity best placed for `target` - see
     /// [`Readers::claim`] - opened at `target` when there is none, evicting
     /// the coldest reader when the pool is full. Positioning an existing
@@ -1868,18 +2347,22 @@ impl ReaderPool {
         pre: Option<&str>,
         range: Option<ColorRange>,
         deep: bool,
+        direct: bool,
         facts: &MediaFacts,
         target: i64,
         keyframes: bool,
     ) -> Result<Arc<Mutex<Reader>>> {
+        // As `SourceKey::reader` has it.
+        let (key_width, key_height) = if direct { (0, 0) } else { (width, height) };
         let key = (
             path.to_path_buf(),
-            width,
-            height,
+            key_width,
+            key_height,
             chain.map(str::to_owned),
             pre.map(str::to_owned),
             range,
             deep,
+            direct,
             keyframes,
         );
         {
@@ -1892,6 +2375,13 @@ impl ReaderPool {
             if let Some(reader) = readers.claim(&key, target) {
                 return Ok(reader);
             }
+            let spared = if direct {
+                readers.spare_chip()
+            } else {
+                Vec::new()
+            };
+            drop(readers);
+            let_go(spared);
         }
 
         // Opened outside the lock: opening a file and seeking it is the slow
@@ -1905,6 +2395,7 @@ impl ReaderPool {
             pre,
             range,
             deep,
+            direct,
             facts.rate,
             facts.still,
             target,
@@ -1950,6 +2441,9 @@ impl ReaderPool {
         if let Ok(mut cache) = self.treated.lock() {
             let budget = cache.budget;
             *cache = FrameCache::new(budget);
+        }
+        if let Ok(mut copies) = self.copies.lock() {
+            copies.clear();
         }
     }
 }
@@ -2049,6 +2543,150 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_phones_level_is_as_few_sixteenths_as_cover() {
+        assert_eq!(fine_level_for((3840, 2160), (1080, 608)), (1200, 674));
+        assert_eq!(fine_level_for((2160, 3840), (1080, 1920)), (1080, 1920));
+        assert_eq!(fine_level_for((3840, 2160), (3840, 2160)), (3840, 2160));
+        assert_eq!(fine_level_for((1920, 1080), (4000, 4000)), (1920, 1080));
+        assert_eq!(fine_level_for((3840, 2160), (2, 2)), (240, 134));
+    }
+
+    /// A phone's preview of 60 frames a second in a project of 30 draws one
+    /// in two, and a late one goes straight to where the playhead is; a
+    /// frame somebody else waits for on the way is still handed to them.
+    #[test]
+    fn a_phone_draws_only_the_frames_waited_for() {
+        let path = counting_video("skips", 32, 40);
+        let pool = ReaderPool::new(1 << 24, 4);
+        let rate = FrameRate::THIRTY;
+        let ask = |index: i64, light: bool| {
+            let request = FrameRequest::new(&path, rate.time_of_frame(index), 32, 32)
+                .at_any_size(true)
+                .from_light_copy(light);
+            pool.frame(&request).expect("a frame")
+        };
+        let decoded = || pool.counters.decoded.load(Ordering::Relaxed);
+        for index in [0, 2, 4, 6, 30] {
+            assert_eq!(
+                ask(index, true).pixels(),
+                ask(index, false).pixels(),
+                "{index}"
+            );
+        }
+        let opened: u64 = pool.readers_opened().iter().map(|(_, count)| count).sum();
+        assert_eq!(opened, 2, "the walk is one reader's");
+        let before = decoded();
+        let request = FrameRequest::new(&path, rate.time_of_frame(34), 32, 32)
+            .at_any_size(true)
+            .from_light_copy(true);
+        let (_, key) = pool.locate(&request).expect("located");
+        let waiting = pool.wait_for(&key);
+        ask(38, true);
+        assert_eq!(decoded() - before, 2, "34 for the one waiting, and 38");
+        assert!(pool.cached_source(&key).is_some());
+        drop(waiting);
+        assert!(pool.wanted.lock().expect("the list").is_empty());
+    }
+
+    /// A finger finds pictures there already the way it is dragged, the
+    /// right ones, and a second time there is nothing left to draw.
+    #[test]
+    fn what_a_finger_goes_to_is_drawn_before_it_comes() {
+        let path = counting_video("towards", 32, 90);
+        let rate = FrameRate::THIRTY;
+        let at = |index: i64, light: bool| {
+            FrameRequest::new(&path, rate.time_of_frame(index), 32, 32)
+                .at_any_size(true)
+                .from_light_copy(light)
+        };
+        for forward in [false, true] {
+            let pool = ReaderPool::new(1 << 24, 4);
+            let fill = |index: i64, light: bool, goes_on: bool| {
+                pool.fill_towards(&at(index, light), forward, &|from, to| {
+                    assert!(from < to);
+                    goes_on
+                })
+                .expect("fills")
+            };
+            assert!(!fill(40, false, true), "a phone's only");
+            assert!(fill(40, true, false), "stopped before the first");
+            assert_eq!(pool.counters.decoded.load(Ordering::Relaxed), 0);
+            while fill(40, true, true) {}
+            let (_, mut key) = pool.locate(&at(40, true)).expect("located");
+            let held: Vec<i64> = (0..90)
+                .filter(|index| {
+                    key.index = *index;
+                    pool.cached_source(&key).is_some()
+                })
+                .collect();
+            assert!(held.len() >= 6, "{held:?}");
+            assert!(
+                held.iter().all(|at| (*at >= 40) == forward || *at == 40),
+                "{held:?}"
+            );
+            assert!(held.windows(2).all(|two| two[1] - two[0] <= 2), "{held:?}");
+            for index in held {
+                assert_eq!(
+                    pool.frame(&at(index, true)).expect("a frame").pixels(),
+                    pool.frame(&at(index, false)).expect("a frame").pixels(),
+                    "{index}"
+                );
+            }
+            assert!(!fill(40, true, true), "all there");
+        }
+    }
+
+    /// A phone's chip is not left to readers nobody is using: past a few,
+    /// the coldest closes for the next. One that is playing stays.
+    #[test]
+    fn idle_readers_leave_the_chip_to_the_next() {
+        let pool = ReaderPool::new(1 << 24, 8);
+        let ask = |name: &str| {
+            let path = counting_video(name, 32, 4);
+            let request = FrameRequest::new(&path, Rational::ZERO, 32, 32)
+                .at_any_size(true)
+                .from_light_copy(true);
+            pool.frame(&request).expect("a frame");
+        };
+        let warm = || pool.readers.lock().expect("the readers").warm.len();
+        for name in ["chip-a", "chip-b", "chip-c", "chip-d", "chip-e"] {
+            ask(name);
+        }
+        assert_eq!(warm(), 5, "all asked for just now: none is idle");
+        std::thread::sleep(RETIRED + std::time::Duration::from_millis(50));
+        ask("chip-f");
+        assert_eq!(warm(), crate::hardware::IDLE_MEDIACODEC_READERS);
+    }
+
+    /// A zoom asks a phone's reader for a new size at every step of it: the
+    /// one reader serves them all, each at the size asked for.
+    #[test]
+    fn a_zoom_goes_through_every_size_on_one_reader() {
+        let path = counting_video("zoom", 64, 12);
+        let pool = ReaderPool::new(1 << 24, 4);
+        let rate = FrameRate::THIRTY;
+        for (index, side) in [(1, 8), (2, 20), (3, 33), (3, 64), (4, 12)] {
+            let request = FrameRequest::new(&path, rate.time_of_frame(index), side, side)
+                .at_any_size(true)
+                .from_light_copy(true);
+            let frame = pool.frame(&request).expect("a frame");
+            let wanted = fine_level_for((64, 64), (side, side));
+            assert_eq!((frame.width(), frame.height()), wanted, "frame {index}");
+            let plain = FrameRequest::new(&path, rate.time_of_frame(index), 64, 64);
+            let whole = pool.frame(&plain).expect("a frame");
+            let middle = |frame: &Frame| {
+                frame
+                    .pixel(frame.width() / 2, frame.height() / 2)
+                    .expect("in the picture")[0]
+            };
+            let apart = middle(&frame).abs_diff(middle(&whole));
+            assert!(apart <= 3, "frame {index} is another: {apart} levels");
+        }
+        let opened: u64 = pool.readers_opened().iter().map(|(_, count)| count).sum();
+        assert_eq!(opened, 2, "one for the preview, one for the whole picture");
+    }
+
+    #[test]
     fn the_cache_evicts_least_recently_used_within_budget() {
         // Frames are 16 bytes each (2x2); budget holds exactly two.
         let mut cache = FrameCache::new(32);
@@ -2059,6 +2697,7 @@ pub(crate) mod tests {
             index,
             range: None,
             deep: false,
+            direct: false,
         };
         cache.insert(key(0), Arc::new(Frame::black(2, 2)));
         cache.insert(key(1), Arc::new(Frame::black(2, 2)));
@@ -2165,6 +2804,7 @@ pub(crate) mod tests {
                 index: 0,
                 range: None,
                 deep: false,
+                direct: false,
             },
             Arc::new(Frame::black(2, 2)),
         );
@@ -2538,6 +3178,50 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&first, &again), "the same remembered frame");
         assert_eq!(pool.stats().since(before).decoded, 0, "no second walk");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A request that asks for the light copy reads it; one that does not -
+    /// an export's - reads the original, whatever was adopted.
+    #[test]
+    fn a_light_copy_is_read_only_when_asked_for() {
+        let original = counting_video("light-original", 64, 30);
+        let copy = counting_video("light-copy", 32, 30);
+        let pool = ReaderPool::new(64 * 1024 * 1024, 4);
+        pool.adopt_copy(&original, copy.clone());
+        let at = FrameRate::THIRTY.time_of_frame(10);
+        let request = FrameRequest::new(&original, at, 64, 64);
+
+        let whole = pool.source(&request).expect("the original decodes");
+        assert_eq!((whole.width(), whole.height()), (64, 64));
+        let light = pool
+            .source(&request.clone().from_light_copy(true))
+            .expect("the copy decodes");
+        assert_eq!((light.width(), light.height()), (32, 32));
+
+        pool.clear();
+        assert_eq!(pool.copy_of(&original), None, "cleared with the rest");
+        let _ = std::fs::remove_file(&original);
+        let _ = std::fs::remove_file(&copy);
+    }
+
+    /// A light copy gone from disk is forgotten, and the original serves
+    /// the frame.
+    #[test]
+    fn a_light_copy_that_vanished_falls_back_to_the_original() {
+        let original = counting_video("light-gone", 32, 10);
+        let pool = ReaderPool::new(64 * 1024 * 1024, 2);
+        let copy = counting_video("light-goes", 16, 10);
+        pool.adopt_copy(&original, copy.clone());
+        let request = FrameRequest::new(&original, FrameRate::THIRTY.time_of_frame(3), 32, 32)
+            .at_any_size(true)
+            .from_light_copy(true);
+        let light = pool.frame(&request).expect("the copy serves it");
+        assert_eq!((light.width(), light.height()), (16, 16));
+        std::fs::remove_file(&copy).expect("the copy goes");
+        let frame = pool.frame(&request).expect("the original serves it");
+        assert_eq!((frame.width(), frame.height()), (32, 32));
+        assert_eq!(pool.copy_of(&original), None, "the dead copy is forgotten");
+        let _ = std::fs::remove_file(&original);
     }
 
     /// A JPEG still through a pool that cannot cache: every request has to

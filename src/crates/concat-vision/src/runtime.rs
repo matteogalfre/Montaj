@@ -156,10 +156,20 @@ impl Model {
         let threads = std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1)
-            .clamp(1, 8);
+            // A phone's cores are not alike: past the four quickest, each
+            // more is one the others wait for.
+            .clamp(1, if cfg!(target_os = "android") { 4 } else { 8 });
         builder = builder
             .with_intra_threads(threads)
             .map_err(|error| format!("onnx runtime: {error}"))?;
+        // Between two frames the runtime's threads wait by turning in
+        // circles, which on a phone takes the cores and the heat from the
+        // reader fetching the next one.
+        if cfg!(target_os = "android") {
+            builder = builder
+                .with_intra_op_spinning(false)
+                .map_err(|error| format!("onnx runtime: {error}"))?;
+        }
         let session = builder
             .commit_from_memory(bytes)
             .map_err(|error| format!("cutout model: {error}"))?;

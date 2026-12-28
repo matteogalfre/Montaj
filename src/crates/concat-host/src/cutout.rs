@@ -332,11 +332,18 @@ impl Cutouts {
             };
             let open = |segmenter: &Segmenter| {
                 let (w, h) = size_for(segmenter);
-                let options = DecodeOptions::default()
-                    .starting_at(start)
-                    .scaled_to(w, h)
-                    .at_rate(FrameRate::new(Rational::new(i64::from(MASK_RATE), 1)))
-                    .limited_to(run.len() as u64);
+                let options = DecodeOptions::default().starting_at(start).scaled_to(w, h);
+                // A phone's chips pass over the pictures between two
+                // instants without drawing them, when it is the reader that
+                // says which it wants; reading each 4K one back to drop five
+                // in six of them took several times what the model does.
+                let options = if cfg!(target_os = "android") {
+                    options.direct(true)
+                } else {
+                    options
+                        .at_rate(FrameRate::new(Rational::new(i64::from(MASK_RATE), 1)))
+                        .limited_to(run.len() as u64)
+                };
                 Decoder::open(&request.media_path, &options).map_err(|error| error.to_string())
             };
             let mut decoder = open(&active)?;
@@ -345,6 +352,9 @@ impl Cutouts {
             while next < run.len() {
                 if job.cancelled() {
                     return Err(Halt::Cancelled);
+                }
+                if cfg!(target_os = "android") && next > 0 {
+                    decoder.skip_to(Rational::new(run[next] as i64, 1000));
                 }
                 let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? else {
                     // The file ran out before its stated length: what was

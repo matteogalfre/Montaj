@@ -247,8 +247,13 @@ impl Prefetcher {
     /// How many decoders run at once: a quarter of the machine's threads,
     /// two at least and four at most. A decoder is single-threaded on the
     /// walk from a keyframe, so this is roughly the share of the machine
-    /// decoding may take while the window and the mix keep the rest.
+    /// decoding may take while the window and the mix keep the rest. Four on
+    /// a phone, where they wait for its chips more than they work, and a
+    /// video over a video needs both read at once.
     pub fn default_workers() -> usize {
+        if cfg!(target_os = "android") {
+            return 4;
+        }
         std::thread::available_parallelism().map_or(2, |threads| (threads.get() / 4).clamp(2, 4))
     }
 

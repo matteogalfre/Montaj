@@ -19,7 +19,7 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use concat_doc::model::Frame;
@@ -51,6 +51,7 @@ enum Msg {
         on: bool,
         duration: f64,
     },
+    Easy(bool),
     ResetStats,
 }
 
@@ -59,12 +60,32 @@ struct Doc {
     clips: Arc<Vec<ExportClip>>,
     /// The frame of the sequence showing.
     frame: Frame,
+    /// Playing at half the size; see [`Handle::easy`].
+    easy: bool,
+    /// The part of its size it plays at; see [`Relief`].
+    part: f64,
 }
 
 impl Doc {
     /// The frame's size in pixels.
     fn size(&self) -> (u32, u32) {
         (self.frame.width.get(), self.frame.height.get())
+    }
+
+    /// The size it is drawn at on `surface`: half of what fits while a hot
+    /// phone plays it.
+    fn size_on(&self, surface: (u32, u32), moving: bool) -> (u32, u32) {
+        let whole = fit(self.size(), surface);
+        let part = match (moving, self.easy) {
+            (false, _) => return whole,
+            (true, true) => self.part.min(0.5),
+            (true, false) => self.part,
+        };
+        if part >= 1.0 {
+            return whole;
+        }
+        let less = |side: u32| (f64::from(side) * part).round() as u32;
+        fit(self.size(), (less(whole.0), less(whole.1)))
     }
 }
 
@@ -144,6 +165,11 @@ impl Handle {
         self.send(Msg::Playing { on, duration });
     }
 
+    /// Plays at half the size, or whole again: what a hot phone is given.
+    pub fn easy(&self, on: bool) {
+        self.send(Msg::Easy(on));
+    }
+
     /// The numbers so far.
     pub fn stats(&self) -> Stats {
         self.stats
@@ -176,12 +202,22 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
     let mut target: Option<target::Target> = None;
     let mut doc: Option<Doc> = None;
     let mut playing = false;
+    let mut easy = false;
     let mut duration = 0.0f64;
-    let mut pending: Option<(f64, Instant)> = None;
+    // The instant to draw, since when it is wanted, and whether a picture
+    // near it will do: a finger on the timeline.
+    let mut pending: Option<(f64, Instant, bool)> = None;
+    // Where a picture near the playhead stands for the one there.
+    let mut settle: Option<f64> = None;
+    let mut relief = Relief::default();
     let mut next_frame = Instant::now();
     let mut window_start = Instant::now();
     let mut window_frames = 0u32;
     let mut scrub_total = 0.0f64;
+    let mut run = Run::default();
+    let mut drag = Drag::default();
+    let filler = Filler::start();
+    let mut last_at = 0.0f64;
     let stat = |with: &dyn Fn(&mut Stats)| {
         with(
             &mut stats
@@ -196,6 +232,26 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
             match rx.recv_timeout(wait) {
                 Ok(message) => Some(message),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else if let Some(at) = settle {
+            match rx.recv_timeout(SETTLE) {
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    settle = None;
+                    pending = Some((at, Instant::now(), false));
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else if drag.shown > 0 {
+            // A finger that has stopped: what the drag was like is said.
+            match rx.recv_timeout(DRAG_OVER) {
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    std::mem::take(&mut drag).say();
+                    None
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         } else {
@@ -249,17 +305,29 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                 Msg::Seek { at, sent } => {
                     // The newest seek wins; the time it waited counts from
                     // the first one it superseded, as a finger feels it.
-                    let since = pending.map_or(sent, |(_, first)| first);
-                    pending = Some((at, since));
+                    let since = pending.map_or(sent, |(_, first, _)| first);
+                    pending = Some((at, since, true));
+                    settle = None;
                 }
                 Msg::Edit { clips, frame } => {
+                    // The clips may be the ones it had, and what was found for
+                    // them new: the masks of a cutout lie in the project's
+                    // folder, read once as the plan is made.
+                    if let Some(target) = &target {
+                        target.monitor().forget_plan();
+                    }
                     duration = clips
                         .iter()
                         .map(|clip| clip.start + clip.duration)
                         .fold(0.0, f64::max);
-                    doc = Some(Doc { clips, frame });
+                    doc = Some(Doc {
+                        clips,
+                        frame,
+                        easy,
+                        part: relief.part(),
+                    });
                     if pending.is_none() {
-                        pending = Some((playback.position_now(), Instant::now()));
+                        pending = Some((playback.position_now(), Instant::now(), false));
                     }
                 }
                 Msg::Playing {
@@ -268,6 +336,8 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                 } => {
                     playing = on;
                     duration = total;
+                    settle = None;
+                    filler.stop();
                     if on {
                         next_frame = Instant::now();
                         window_start = Instant::now();
@@ -275,6 +345,13 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                         stat(&|stats| stats.late_frames = 0);
                     } else if let Some(target) = target.as_ref() {
                         target.monitor().shrink();
+                    }
+                    std::mem::take(&mut run).say();
+                }
+                Msg::Easy(on) => {
+                    easy = on;
+                    if let Some(doc) = doc.as_mut() {
+                        doc.easy = on;
                     }
                 }
                 Msg::ResetStats => {
@@ -298,10 +375,10 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                 stats.fallbacks += 1;
             });
             if !playing && pending.is_none() {
-                pending = Some((playback.position_now(), Instant::now()));
+                pending = Some((playback.position_now(), Instant::now(), false));
             }
         }
-        let (Some(drawing), Some(doc)) = (target.as_mut(), doc.as_ref()) else {
+        let (Some(drawing), Some(doc)) = (target.as_mut(), doc.as_mut()) else {
             continue;
         };
         let fps = doc.frame.rate.display_per_second().max(1.0);
@@ -316,11 +393,24 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
             if at >= duration {
                 playback.pause();
                 playing = false;
-                pending = Some((duration, Instant::now()));
+                pending = Some((duration, Instant::now(), false));
                 continue;
             }
-            let drawn = drawing.draw(doc, at, true);
+            let rate = doc.frame.rate;
+            let per_second = f64::from(rate.num()) / f64::from(rate.den().max(1));
+            let at = on_a_frame(at, per_second);
+            let drawn = drawing.draw(doc, at, Draw::Playing);
             drawing.prefetch(doc, at);
+            if let Ok(shown) = &drawn
+                && let Some(part) = relief.after(shown.draw, interval, Instant::now())
+            {
+                log::info!(
+                    "drawn at {:.0}% of its size from here on: a frame took {:.0} ms to draw",
+                    part * 100.0,
+                    ms(shown.draw)
+                );
+                doc.part = part;
+            }
             let (left, right) = playback.take_levels();
             let peak = f64::from(left.max(right));
             stat(&|stats| stats.audio_peak = stats.audio_peak.max(peak));
@@ -333,6 +423,7 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                 late = ((after - next_frame).as_secs_f64() / interval.as_secs_f64()).ceil() as u64;
                 next_frame = after + interval;
             }
+            run.add(&drawn, late);
             let elapsed = window_start.elapsed();
             let window_fps = (elapsed >= Duration::from_secs(1)).then(|| {
                 let rate = window_frames as f64 / elapsed.as_secs_f64();
@@ -347,11 +438,20 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
                 }
                 note(stats, &drawn);
             });
-        } else if let Some((at, since)) = pending.take() {
-            let drawn = drawing.draw(doc, at, false);
+        } else if let Some((at, since, near)) = pending.take() {
+            let drawn = drawing.draw(doc, at, if near { Draw::Near } else { Draw::Exact });
             let waited = ms(since.elapsed());
-            if drawn.is_ok() {
+            // Forward, only when it outruns the reader: rolling there with
+            // every picture exact is better while it lasts.
+            let exact = drawn.as_ref().is_ok_and(|shown| shown.exact);
+            if near && (at < last_at || (at > last_at && !exact)) {
+                filler.follow(at > last_at, drawing.requests(doc, at));
+            }
+            last_at = at;
+            if let Ok(shown) = &drawn {
                 scrub_total += waited;
+                drag.add(waited, near, shown.picture);
+                settle = (!shown.exact).then_some(at);
             }
             let total = scrub_total;
             stat(&|stats| {
@@ -367,12 +467,304 @@ fn run(rx: mpsc::Receiver<Msg>, playback: Arc<Playback>, stats: Arc<Mutex<Stats>
     }
 }
 
+/// How long after the last picture a drag is over.
+const DRAG_OVER: Duration = Duration::from_millis(400);
+
+/// One drag along the timeline, said in the log as a [`Run`] is.
+#[derive(Default)]
+struct Drag {
+    began: Option<Instant>,
+    ended: Option<Instant>,
+    shown: u32,
+    /// How many of them were not the one before again.
+    others: u32,
+    last: usize,
+    waited: f64,
+    slowest: f64,
+    /// What the exact picture took once the finger rested.
+    rested: Option<f64>,
+}
+
+impl Drag {
+    fn add(&mut self, waited: f64, near: bool, picture: usize) {
+        if !near {
+            if self.shown > 0 {
+                self.rested = Some(waited);
+            }
+            return;
+        }
+        let now = Instant::now();
+        self.began.get_or_insert(now);
+        self.ended = Some(now);
+        self.shown += 1;
+        self.others += u32::from(self.last != picture);
+        self.last = picture;
+        self.waited += waited;
+        self.slowest = self.slowest.max(waited);
+    }
+
+    fn say(self) {
+        let (Some(began), Some(ended)) = (self.began, self.ended) else {
+            return;
+        };
+        // A tap or an edit is one picture, and no drag.
+        if self.shown < 3 {
+            return;
+        }
+        let took = (ended - began).as_secs_f64().max(0.001);
+        log::info!(
+            "dragged {took:.1} s at {:.1} pictures a second, {:.1} of them new; one came {:.0} ms after the finger, \
+             {:.0} ms at worst, the exact one {:.0} ms after it rested",
+            f64::from(self.shown - 1) / took,
+            f64::from(self.others.saturating_sub(1)) / took,
+            self.waited / f64::from(self.shown),
+            self.slowest,
+            self.rested.unwrap_or(0.0),
+        );
+    }
+}
+
+/// `at` moved into the output frame it falls in, always to the same place.
+/// The clock runs between frames, and near the edge of one the picture drawn
+/// and the ones decoded ahead took the instant for different frames: one of
+/// them was then nobody's, and the playhead sought back for it.
+fn on_a_frame(at: f64, fps: f64) -> f64 {
+    if fps <= 0.0 {
+        return at;
+    }
+    ((at * fps + 1e-6).floor() + 0.25) / fps
+}
+
+/// One stretch of playback, said in the log when it ends: how smooth it was
+/// is a phone's to tell, and the log is where it can be read afterwards.
+#[derive(Default)]
+struct Run {
+    began: Option<Instant>,
+    frames: u64,
+    late: u64,
+    decode: Duration,
+    draw: Duration,
+    slowest: Duration,
+}
+
+impl Run {
+    fn add(&mut self, drawn: &Drawn, late: u64) {
+        self.began.get_or_insert_with(Instant::now);
+        self.late += late;
+        if let Ok(Shown { decode, draw, .. }) = drawn {
+            self.frames += 1;
+            self.decode += *decode;
+            self.draw += *draw;
+            self.slowest = self.slowest.max(*decode + *draw);
+        }
+    }
+
+    fn say(self) {
+        let Some(began) = self.began.filter(|_| self.frames > 0) else {
+            return;
+        };
+        let took = began.elapsed().as_secs_f64().max(0.001);
+        let each = |total: Duration| ms(total) / self.frames as f64;
+        log::info!(
+            "played {took:.1} s at {:.1} frames a second, {} skipped; a frame waited {:.1} ms for \
+             its pictures and took {:.1} ms to draw, {:.0} ms at worst",
+            self.frames as f64 / took,
+            self.late,
+            each(self.decode),
+            each(self.draw),
+            ms(self.slowest),
+        );
+        for (way, count) in concat_host::scheduler().pool().readers_opened() {
+            log::info!("readers so far: {count} on {way}");
+        }
+    }
+}
+
+/// What a frame is drawn for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Draw {
+    /// Playback: at the size the phone keeps up with.
+    Playing,
+    /// A finger on the timeline: the nearest picture that is there at once.
+    Near,
+    /// A playhead at rest: the picture there, at its whole size.
+    Exact,
+}
+
+/// One frame drawn: what its pictures and its drawing took, and whether
+/// they are the ones at its instant.
+pub(crate) struct Shown {
+    decode: Duration,
+    draw: Duration,
+    exact: bool,
+    /// Tells one set of pictures from another, for [`Drag`] to count.
+    picture: usize,
+}
+
+/// Which way a finger goes and the pictures it was last over.
+type Heading = (bool, Vec<concat_media::FrameRequest>);
+
+/// The thread that draws the pictures a finger is dragged towards; see
+/// `ReaderPool::fill_towards`.
+struct Filler {
+    /// Nothing when there is nothing to do.
+    heading: Arc<(Mutex<Option<Heading>>, Condvar)>,
+}
+
+impl Filler {
+    fn start() -> Filler {
+        let heading = Arc::new((Mutex::new(None), Condvar::new()));
+        let shared = Arc::clone(&heading);
+        let named = std::thread::Builder::new().name("concat-filler".into());
+        if let Err(error) = named.spawn(move || Self::run(&shared)) {
+            log::warn!("nothing is drawn ahead of a finger: {error}");
+        }
+        Filler { heading }
+    }
+
+    fn follow(&self, forward: bool, requests: Vec<concat_media::FrameRequest>) {
+        *lock(&self.heading.0) = Some((forward, requests));
+        self.heading.1.notify_one();
+    }
+
+    fn stop(&self) {
+        *lock(&self.heading.0) = None;
+    }
+
+    fn run(heading: &(Mutex<Option<Heading>>, Condvar)) {
+        let pool = concat_host::scheduler().pool();
+        loop {
+            let taken = {
+                let mut wanted = lock(&heading.0);
+                loop {
+                    if let Some(taken) = wanted.as_ref() {
+                        break taken.clone();
+                    }
+                    wanted = heading
+                        .1
+                        .wait(wanted)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let (forward, requests) = &taken;
+            let mut drew = false;
+            for request in requests {
+                // Of use while the finger goes the same way and has not
+                // passed them, nor gone off by more than a second.
+                let second = concat_core::time::Rational::from_int(1);
+                let goes_on = |from: concat_core::time::Rational, to| {
+                    lock(&heading.0).as_ref().is_some_and(|(way, now)| {
+                        way == forward
+                            && now.iter().any(|now| {
+                                now.path == request.path
+                                    && if *forward {
+                                        now.time < to && now.time + second >= request.time
+                                    } else {
+                                        now.time >= from && now.time <= request.time + second
+                                    }
+                            })
+                    })
+                };
+                drew |= pool
+                    .fill_towards(request, *forward, &goes_on)
+                    .unwrap_or(false);
+            }
+            if !drew {
+                // All there: until the finger moves again.
+                let mut wanted = lock(&heading.0);
+                if wanted.as_ref() == Some(&taken) {
+                    *wanted = None;
+                }
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// What one draw took, or why it did not happen.
-pub(crate) type Drawn = Result<(Duration, Duration), String>;
+pub(crate) type Drawn = Result<Shown, String>;
+
+/// How long a finger rests on a picture near the playhead before the one
+/// there is drawn.
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// How small playback is drawn for its drawing to keep up. Effects,
+/// transitions and stacked pictures cost by the pixel, and a smaller frame
+/// that moves is worth more on a phone than a sharp one that stutters. The
+/// footage is read as before, so a change of size costs no frame.
+#[derive(Default)]
+struct Relief {
+    level: usize,
+    /// Slow frames of late: two up for one, one down for a quick one.
+    strain: u32,
+    /// Since when every frame would have been quick a size up as well.
+    calm: Option<Instant>,
+    /// How many times it went back up and had to come down again.
+    relapses: u32,
+    rose: Option<Instant>,
+}
+
+impl Relief {
+    const PARTS: [f64; 4] = [1.0, 0.75, 0.5, 0.35];
+    /// Slow frames, counted as `strain` counts them, before it goes down.
+    const STRAINED: u32 = 6;
+
+    fn part(&self) -> f64 {
+        Self::PARTS[self.level]
+    }
+
+    /// Takes in what a frame took to draw, of the `interval` it had; the
+    /// new part when that changes.
+    fn after(&mut self, draw: Duration, interval: Duration, now: Instant) -> Option<f64> {
+        let load = draw.as_secs_f64() / interval.as_secs_f64().max(1e-6);
+        if load > 0.7 {
+            self.strain += 2;
+            self.calm = None;
+        } else {
+            self.strain = self.strain.saturating_sub(1);
+        }
+        if self.strain >= Self::STRAINED {
+            self.strain = 0;
+            if self.level + 1 == Self::PARTS.len() {
+                return None;
+            }
+            if self
+                .rose
+                .take()
+                .is_some_and(|rose| now - rose < Duration::from_secs(10))
+            {
+                self.relapses = (self.relapses + 1).min(5);
+            }
+            self.level += 1;
+            return Some(self.part());
+        }
+        let up = self.level.checked_sub(1)?;
+        let grown = (Self::PARTS[up] / self.part()).powi(2);
+        if load * grown > 0.5 {
+            self.calm = None;
+            return None;
+        }
+        let calm = *self.calm.get_or_insert(now);
+        // Longer each time it was wrong, or a hard passage would have it
+        // going up and down all through.
+        if now - calm < Duration::from_secs(2 << self.relapses) {
+            return None;
+        }
+        self.calm = None;
+        self.rose = Some(now);
+        self.level = up;
+        Some(self.part())
+    }
+}
 
 fn note(stats: &mut Stats, drawn: &Drawn) {
     match drawn {
-        Ok((decode, draw)) => {
+        Ok(Shown { decode, draw, .. }) => {
             stats.frames += 1;
             stats.last_decode_ms = ms(*decode);
             stats.last_draw_ms = ms(*draw);
@@ -386,7 +778,9 @@ fn note(stats: &mut Stats, drawn: &Drawn) {
     }
 }
 
-fn spec(doc: &Doc, at: f64, size: (u32, u32), moving: bool) -> concat_host::preview::FrameSpec {
+fn spec(doc: &Doc, at: f64, surface: (u32, u32), draw: Draw) -> concat_host::preview::FrameSpec {
+    let moving = draw == Draw::Playing;
+    let size = doc.size_on(surface, moving);
     let canvas = doc.frame.canvas;
     concat_host::preview::FrameSpec {
         time: at,
@@ -395,7 +789,8 @@ fn spec(doc: &Doc, at: f64, size: (u32, u32), moving: bool) -> concat_host::prev
         moving,
         color_space: concat_export::ColorSpace::of(&doc.frame.color),
         canvas: [canvas.r, canvas.g, canvas.b, canvas.a],
-        nearest: false,
+        nearest: draw == Draw::Near,
+        read_for: Some(doc.size_on(surface, false)),
     }
 }
 
@@ -413,7 +808,7 @@ mod target {
     use ndk::hardware_buffer_format::HardwareBufferFormat;
     use ndk::native_window::NativeWindow;
 
-    use super::{Doc, Drawn, fit, spec};
+    use super::{Doc, Draw, Drawn, Shown, spec};
 
     /// The device, kept across surfaces: a phone backgrounded and brought
     /// back gets a new Surface, not a new GPU.
@@ -531,7 +926,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
         fn cpu(window: NativeWindow, width: u32, height: u32) -> Target {
             Target::Cpu(CpuTarget {
                 window,
-                monitor: Monitor::new(),
+                monitor: Monitor::new().from_light_copies(),
                 geometry: (0, 0),
                 size: (width, height),
             })
@@ -597,22 +992,35 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
         }
 
         pub fn prefetch(&self, doc: &Doc, at: f64) {
-            let size = match self {
-                Target::Gpu(gpu) => fit(doc.size(), (gpu.config.width, gpu.config.height)),
-                Target::Cpu(cpu) => fit(doc.size(), cpu.size),
+            let surface = match self {
+                Target::Gpu(gpu) => (gpu.config.width, gpu.config.height),
+                Target::Cpu(cpu) => cpu.size,
             };
             self.monitor().prefetch(
                 Arc::clone(&doc.clips),
                 &doc.frame,
-                spec(doc, at, size, true),
+                spec(doc, at, surface, Draw::Playing),
                 8,
             );
         }
 
-        pub fn draw(&mut self, doc: &Doc, at: f64, moving: bool) -> Drawn {
+        /// What the frame at `at` reads, as a scrub draws it.
+        pub fn requests(&self, doc: &Doc, at: f64) -> Vec<concat_media::FrameRequest> {
+            let surface = match self {
+                Target::Gpu(gpu) => (gpu.config.width, gpu.config.height),
+                Target::Cpu(cpu) => cpu.size,
+            };
+            self.monitor().requests_at(
+                Arc::clone(&doc.clips),
+                &doc.frame,
+                spec(doc, at, surface, Draw::Near),
+            )
+        }
+
+        pub fn draw(&mut self, doc: &Doc, at: f64, draw: Draw) -> Drawn {
             match self {
-                Target::Gpu(gpu) => gpu.draw(doc, at, moving),
-                Target::Cpu(cpu) => cpu.draw(doc, at, moving),
+                Target::Gpu(gpu) => gpu.draw(doc, at, draw),
+                Target::Cpu(cpu) => cpu.draw(doc, at, draw),
             }
         }
     }
@@ -705,7 +1113,8 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                         queue.clone(),
                         Arc::clone(&lost),
                         uncaught,
-                    );
+                    )
+                    .from_light_copies();
                     Device {
                         instance: instance.clone(),
                         adapter,
@@ -827,7 +1236,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
             self.gpu.lost.load(Ordering::Relaxed) || self.failures >= FAILURES
         }
 
-        fn draw(&mut self, doc: &Doc, at: f64, moving: bool) -> Drawn {
+        fn draw(&mut self, doc: &Doc, at: f64, draw: Draw) -> Drawn {
             lose_when_asked(&self.gpu.device);
             // The driver's word that the device is gone arrives when the
             // device is polled; without this a draw on a lost device fails
@@ -836,8 +1245,7 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
             if self.gpu.lost.load(Ordering::Relaxed) {
                 return Err("the GPU device was lost".to_owned());
             }
-            let size = fit(doc.size(), (self.config.width, self.config.height));
-            let spec = spec(doc, at, size, moving);
+            let spec = spec(doc, at, (self.config.width, self.config.height), draw);
             let started = Instant::now();
             // A frame that cannot be read is the footage's failure, not
             // the device's, and does not count against it.
@@ -852,7 +1260,19 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                 Ok(()) => self.failures = 0,
                 Err(_) => self.failures += 1,
             }
-            drawn.map(|()| (decoded, drawing.elapsed()))
+            drawn.map(|()| Shown {
+                decode: decoded,
+                draw: drawing.elapsed(),
+                exact: sources.exact(),
+                picture: sources
+                    .plan()
+                    .layers
+                    .iter()
+                    .filter_map(|layer| layer.source.as_ref())
+                    .fold(0, |all, source| {
+                        all.rotate_left(7) ^ Arc::as_ptr(source) as usize
+                    }),
+            })
         }
 
         /// Draws the frame `sources` make onto the surface.
@@ -974,9 +1394,16 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
     }
 
     impl CpuTarget {
-        fn draw(&mut self, doc: &Doc, at: f64, moving: bool) -> Drawn {
-            let size = fit(doc.size(), self.size);
-            let spec = spec(doc, at, size, moving);
+        fn draw(&mut self, doc: &Doc, at: f64, draw: Draw) -> Drawn {
+            // The frame comes back as bytes, which say nothing of whether
+            // they are the ones asked for.
+            let draw = if draw == Draw::Near {
+                Draw::Exact
+            } else {
+                draw
+            };
+            let spec = spec(doc, at, self.size, draw);
+            let size = (spec.width, spec.height);
             let started = Instant::now();
             let rgba = self
                 .monitor
@@ -1009,7 +1436,12 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
                 }
             }
             drop(buffer);
-            Ok((decoded, drawing.elapsed()))
+            Ok(Shown {
+                decode: decoded,
+                draw: drawing.elapsed(),
+                exact: true,
+                picture: 0,
+            })
         }
     }
 }
@@ -1040,7 +1472,10 @@ mod target {
         pub fn prefetch(&self, _: &Doc, _: f64) {
             match *self {}
         }
-        pub fn draw(&mut self, _: &Doc, _: f64, _: bool) -> Drawn {
+        pub fn requests(&self, _: &Doc, _: f64) -> Vec<concat_media::FrameRequest> {
+            match *self {}
+        }
+        pub fn draw(&mut self, _: &Doc, _: f64, _: super::Draw) -> Drawn {
             match *self {}
         }
     }
@@ -1056,10 +1491,76 @@ mod target {
 
 #[cfg(test)]
 mod tests {
+    /// Wherever in a frame the clock is read, the picture drawn and the one
+    /// the frame before had decoded ahead are the same.
+    #[test]
+    fn a_playing_instant_stands_inside_its_frame() {
+        for fps in [24.0, 30_000.0 / 1001.0, 30.0, 60.0] {
+            for frame in 0..5000 {
+                for into in [0.0, 0.3, 0.5, 0.9999] {
+                    let at = super::on_a_frame((f64::from(frame) + into) / fps, fps);
+                    assert_eq!((at * fps).floor(), f64::from(frame));
+                    assert_eq!((at * fps).round(), f64::from(frame));
+                    let next = (at + 1.0 / fps) * fps;
+                    assert_eq!(next.round(), next.floor());
+                }
+            }
+        }
+        assert_eq!(super::on_a_frame(1.5, 0.0), 1.5);
+    }
+
     #[test]
     fn a_frame_fits_its_surface_without_growing() {
         assert_eq!(super::fit((1920, 1080), (1080, 2000)), (1080, 608));
         assert_eq!(super::fit((1080, 1920), (1080, 1200)), (674, 1200));
         assert_eq!(super::fit((640, 360), (1080, 2000)), (640, 360));
+    }
+
+    #[test]
+    fn a_hot_phone_plays_at_half_the_size_and_rests_at_the_whole() {
+        let mut doc = super::Doc {
+            clips: Default::default(),
+            frame: concat_doc::model::Frame::hd(),
+            easy: false,
+            part: 1.0,
+        };
+        assert_eq!(doc.size_on((1080, 2000), true), (1080, 608));
+        doc.easy = true;
+        assert_eq!(doc.size_on((1080, 2000), true), (540, 304));
+        assert_eq!(doc.size_on((1080, 2000), false), (1080, 608));
+        doc.easy = false;
+        doc.part = 0.75;
+        assert_eq!(doc.size_on((1080, 2000), true), (810, 456));
+        assert_eq!(doc.size_on((1080, 2000), false), (1080, 608));
+    }
+
+    /// Frames that take too long to draw make it smaller, one of them alone
+    /// does not; quick ones make it whole again, later each time that was
+    /// too soon.
+    #[test]
+    fn a_phone_that_cannot_keep_up_draws_smaller() {
+        use std::time::{Duration, Instant};
+        let interval = Duration::from_millis(33);
+        let (slow, quick) = (Duration::from_millis(30), Duration::from_millis(4));
+        let mut relief = super::Relief::default();
+        let mut now = Instant::now();
+        let mut play = |relief: &mut super::Relief, draw: Duration, frames: u32| {
+            for _ in 0..frames {
+                now += interval;
+                relief.after(draw, interval, now);
+            }
+            relief.part()
+        };
+        assert_eq!(play(&mut relief, quick, 100), 1.0);
+        assert_eq!(play(&mut relief, slow, 1), 1.0, "one is an accident");
+        play(&mut relief, quick, 5);
+        assert_eq!(play(&mut relief, slow, 3), 0.75);
+        assert_eq!(play(&mut relief, slow, 3), 0.5);
+        assert_eq!(play(&mut relief, slow, 30), 0.35, "and no smaller");
+        assert_eq!(play(&mut relief, quick, 70), 0.5, "up after two seconds");
+        assert_eq!(play(&mut relief, slow, 3), 0.35);
+        assert_eq!(play(&mut relief, quick, 70), 0.35, "not so soon again");
+        assert_eq!(play(&mut relief, quick, 60), 0.5);
+        assert_eq!(play(&mut relief, quick, 400), 1.0);
     }
 }

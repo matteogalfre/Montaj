@@ -131,7 +131,8 @@ class FakeEngineBridge(context: Context) : EngineBridge {
                 null
             }
         }
-        "reverse.cancel" -> JSONObject().also { cancelled += request.getString("job") }
+        "reverse.cancel", "cutout.cancel" -> JSONObject().also { cancelled += request.getString("job") }
+        "beats.cut", "beats.arrange" -> throw Refusal("invalid", "the in-memory engine hears no beat")
         else -> throw Refusal("invalid", "the in-memory engine does not answer $method")
     }
 

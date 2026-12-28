@@ -69,6 +69,10 @@ pub struct FrameSpec {
     /// the nearest one at hand, and the frame says so; see
     /// `concat_export::preview_sources_of`.
     pub nearest: bool,
+    /// The frame size the files are read for when the frame itself is drawn
+    /// smaller; see `concat_export::PreviewPlan::read_for`. None is the
+    /// frame's own.
+    pub read_for: Option<(u32, u32)>,
 }
 
 /// The reader pool behind the monitor, shareable across threads.
@@ -82,6 +86,9 @@ pub struct Monitor {
     /// The coming cuts playback has already sent a reader to, so each is
     /// sent one once and not once a frame.
     early: Arc<Mutex<Vec<Cut>>>,
+    /// Frames come from each file's light copy where it has one; see
+    /// [`Monitor::from_light_copies`].
+    light: bool,
     #[cfg(feature = "gpu")]
     gpu: Option<Arc<Mutex<concat_render::WgpuCompositor>>>,
 }
@@ -91,6 +98,7 @@ struct PlanEntry {
     clips: Arc<Vec<ExportClip>>,
     width: u32,
     height: u32,
+    read_for: Option<(u32, u32)>,
     rate: (i64, i64),
     color_space: ColorSpace,
     canvas: [u8; 4],
@@ -114,9 +122,18 @@ impl Monitor {
             pool: Arc::clone(crate::scheduler().pool()),
             plan: Arc::new(Mutex::new(None)),
             early: Arc::new(Mutex::new(Vec::new())),
+            light: false,
             #[cfg(feature = "gpu")]
             gpu: None,
         }
+    }
+
+    /// This monitor, reading each file's light copy where it has one
+    /// (`concat_media::ReaderPool::adopt_copy`): the phone's preview. Never
+    /// for a picture that is kept, a cover or a saved frame.
+    pub fn from_light_copies(mut self) -> Self {
+        self.light = true;
+        self
     }
 
     /// A monitor that composites on `device` - the window's - so
@@ -137,6 +154,7 @@ impl Monitor {
             pool: Arc::clone(crate::scheduler().pool()),
             plan: Arc::new(Mutex::new(None)),
             early: Arc::new(Mutex::new(Vec::new())),
+            light: false,
             gpu: Some(Arc::new(Mutex::new(
                 concat_render::WgpuCompositor::with_device(device, queue)
                     .watching(lost)
@@ -318,6 +336,7 @@ impl Monitor {
         if let Some(entry) = slot.as_ref()
             && entry.width == spec.width
             && entry.height == spec.height
+            && entry.read_for == spec.read_for
             && entry.rate == rate
             && entry.color_space == spec.color_space
             && entry.canvas == spec.canvas
@@ -325,7 +344,7 @@ impl Monitor {
         {
             return Arc::clone(&entry.plan);
         }
-        let plan = Arc::new(concat_export::preview_plan(
+        let plan = concat_export::preview_plan(
             &clips,
             spec.width,
             spec.height,
@@ -333,11 +352,17 @@ impl Monitor {
             rate.1,
             spec.color_space,
             spec.canvas,
-        ));
+        );
+        let mut plan = plan.from_light_copies(self.light);
+        if let Some(size) = spec.read_for {
+            plan = plan.read_for(size);
+        }
+        let plan = Arc::new(plan);
         *slot = Some(PlanEntry {
             clips,
             width: spec.width,
             height: spec.height,
+            read_for: spec.read_for,
             rate,
             color_space: spec.color_space,
             canvas: spec.canvas,
@@ -425,6 +450,22 @@ impl Monitor {
         );
     }
 
+    /// The pictures of files the frame at `spec` is made of, for work ahead
+    /// of a scrub; see `concat_media::ReaderPool::fill_towards`.
+    pub fn requests_at(
+        &self,
+        clips: Arc<Vec<ExportClip>>,
+        settings: &DocumentSettings,
+        spec: FrameSpec,
+    ) -> Vec<concat_media::FrameRequest> {
+        let plan = self.plan_for(clips, settings, spec);
+        let frame = f64::from(settings.rate.den().max(1)) / f64::from(settings.rate.num().max(1));
+        concat_export::preview_moments(&plan, spec.time - frame, 1)
+            .into_iter()
+            .flat_map(|moment| moment.frames)
+            .collect()
+    }
+
     /// Gets a reader to each cut playback is coming to, soonest first and
     /// one at a time, before the frames ahead reach it; see
     /// `concat_media::ReaderPool::prepare`. Asked every frame: a cut is
@@ -465,7 +506,7 @@ impl Monitor {
             let lasts = most.map_or(next.lasts, |most| most.min(next.lasts));
             let pool = Arc::clone(&self.pool);
             let early = Arc::clone(&self.early);
-            crate::scheduler().submit(concat_media::Priority::Filmstrip, move || {
+            let work = move || {
                 let cut = cut(&next);
                 let sent = || {
                     early
@@ -480,7 +521,17 @@ impl Monitor {
                 if matches!(pool.prepare(&next.request, lasts), Ok(false)) {
                     sent().retain(|sent| *sent != cut);
                 }
-            });
+            };
+            // A phone has two workers, and frames ahead keep both: a cut
+            // waited behind them until it was there. It gets a thread.
+            if cfg!(target_os = "android") {
+                let named = std::thread::Builder::new().name("concat-cut".to_owned());
+                if let Err(error) = named.spawn(work) {
+                    log::debug!("a cut goes unprepared: {error}");
+                }
+            } else {
+                crate::scheduler().submit(concat_media::Priority::Filmstrip, work);
+            }
         }
     }
 

@@ -42,6 +42,8 @@
 //! | `start`, `duration` | where it sits on the timeline and how long, seconds |
 //! | `sourceStart` | seconds into the file where what it shows begins: the earlier end of the span it shows, whichever way it plays |
 //! | `speed` | seconds of file per second of timeline: the clip's speed, or the average over a speed curve; its size, whichever way it plays |
+//! | `speedCurve` | the speed curve's points, as `setClipSpeedCurve` takes them; absent at one pace |
+//! | `cutout` | whether its background is taken away; absent when not |
 //! | `volume` | its level, 1 as recorded |
 //! | `text` | a title's words and look, as `updateClip`'s `text` takes it |
 //! | `videoEffects` | the picture chain in order, as `updateClip` takes it; on a transition, its package first, with its knobs |
@@ -247,6 +249,23 @@ fn clip(document: &Model, id: ItemId, item: &Item) -> Value {
     put("name", json!(name));
     put("sourceStart", json!(source_start));
     put("speed", json!(speed));
+    if let Some(points) = concat_doc::commands::speed_graph(item) {
+        let points: Vec<wire::SpeedPoint> = points
+            .iter()
+            .map(|point| wire::SpeedPoint {
+                at: point.at,
+                speed: point.speed,
+                slope: point.slope,
+            })
+            .collect();
+        put(
+            "speedCurve",
+            serde_json::to_value(points).unwrap_or_default(),
+        );
+    }
+    if item.picture.cutout.is_some() {
+        put("cutout", json!(true));
+    }
     put("volume", json!(item.sound.volume.value));
 
     let mut picture_chain: Vec<wire::AppliedFilter> = Vec::new();

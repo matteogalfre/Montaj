@@ -129,6 +129,10 @@ data class Clip(
     val masks: List<JSONObject> = emptyList(),
     /** The entrance (`in`), exit (`out`) and loop (`loop`), or none. */
     val motion: JSONObject? = null,
+    /** The speed through the clip when it is not one pace. */
+    val speedCurve: List<SpeedPoint>? = null,
+    /** Whether what is behind the person is taken away. */
+    val cutout: Boolean = false,
 ) {
     val end get() = start + duration
 
@@ -243,6 +247,10 @@ data class ProjectView(
                         crop = it.optJSONObject("crop"),
                         masks = it.optJSONArray("masks")?.let { list -> (0 until list.length()).mapNotNull { i -> list.optJSONObject(i) } }.orEmpty(),
                         motion = it.optJSONObject("motion"),
+                        speedCurve = it.optJSONArray("speedCurve")?.objects()?.map { point ->
+                            SpeedPoint(point.optDouble("at"), point.optDouble("speed"), if (point.isNull("slope")) null else point.optDouble("slope"))
+                        },
+                        cutout = it.optBoolean("cutout"),
                     )
                 }.sortedBy { it.start },
                 createdId = json.optString("createdId").ifEmpty { null },

@@ -119,6 +119,24 @@ impl Mask {
         (top * (1.0 - fy) + bottom * fy) / 255.0
     }
 
+    /// Where a fraction across the picture falls: the columns either side of
+    /// it, and how far it is from the first to the second.
+    pub(crate) fn column_at(&self, u: f32) -> (usize, usize, f32) {
+        between(u, self.width)
+    }
+
+    /// One row of the mask at a fraction down the picture, in `0..=1`, into
+    /// `line`, a value a column: [`Mask::sample`] with the rows already
+    /// mixed.
+    pub(crate) fn line_at(&self, v: f32, line: &mut [f32]) {
+        let (above, below, part) = between(v, self.height);
+        let width = self.width as usize;
+        let row = |y: usize| &self.data[y * width..(y + 1) * width];
+        for ((out, &a), &b) in line.iter_mut().zip(row(above)).zip(row(below)) {
+            *out = (f32::from(a) * (1.0 - part) + f32::from(b) * part) / 255.0;
+        }
+    }
+
     /// The mask softened: three box blurs of `radius` pixels, which is a
     /// gaussian to the eye at a fraction of the cost. Zero is the mask
     /// itself.
@@ -175,6 +193,16 @@ impl Mask {
             .collect();
         Mask::from_bytes(info.width, info.height, data)
     }
+}
+
+/// The two of `count` pixels a fraction lies between, clamped to the edge,
+/// and how far it is from the first to the second.
+fn between(fraction: f32, count: u32) -> (usize, usize, f32) {
+    let last = i64::from(count.max(1)) - 1;
+    let at = fraction.clamp(0.0, 1.0) * count as f32 - 0.5;
+    let first = at.floor();
+    let hold = |at: i64| at.clamp(0, last) as usize;
+    (hold(first as i64), hold(first as i64 + 1), at - first)
 }
 
 /// One horizontal box blur, every row.

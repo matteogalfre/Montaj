@@ -60,6 +60,9 @@ enum Codec<'a> {
     /// A decoder by name in place of the built-in one: the platform's
     /// decoder wrapped as a codec, MediaCodec's.
     Named(&'static str),
+    /// MediaCodec's, decoding onto a stage the graphics chip reads.
+    #[cfg(target_os = "android")]
+    Staged(&'static str, &'a crate::surface::Stage),
 }
 
 /// Where a reader's codec runs when it is not plain software.
@@ -75,7 +78,14 @@ enum OnChip {
     /// The platform's own decoder behind a codec of its own: frames arrive
     /// in memory already. Holds its seat on the chip for as long as it
     /// lasts; see [`hardware::MEDIACODEC_READERS`].
-    Wrapped { device: HwDevice, _seat: Seat },
+    Wrapped {
+        device: HwDevice,
+        _seat: Seat,
+        /// Where its pictures arrive when they never enter memory whole;
+        /// see [`DecodeOptions::direct`].
+        #[cfg(target_os = "android")]
+        stage: Option<crate::surface::Stage>,
+    },
 }
 
 impl OnChip {
@@ -193,6 +203,12 @@ pub struct DecodeOptions {
     /// pre-chain runs, since those are FFmpeg filters on eight bits. See
     /// [`Frame::signal`].
     pub deep: bool,
+    /// Shrink and convert each picture on the graphics chip, straight from
+    /// the video chip, instead of on the processor: a phone's preview of
+    /// 4K footage. The scaling is not FFmpeg's to the last level, so never
+    /// for an export. Android only, and only where nothing else is asked of
+    /// the picture; ignored otherwise.
+    pub direct: bool,
 }
 
 impl DecodeOptions {
@@ -274,6 +290,12 @@ impl DecodeOptions {
     /// Keeps a wide or HDR source deep; see [`DecodeOptions::deep`].
     pub fn deep(mut self, deep: bool) -> Self {
         self.deep = deep;
+        self
+    }
+
+    /// Draws pictures on the graphics chip; see [`DecodeOptions::direct`].
+    pub fn direct(mut self, direct: bool) -> Self {
+        self.direct = direct;
         self
     }
 
@@ -615,6 +637,19 @@ fn video_filter(
     parts.join(",")
 }
 
+/// The luma weights of red and blue in `matrix`, for the ones the graphics
+/// chip's conversion knows. A stream that names none is read as swscale
+/// reads it, so that the preview and the export agree.
+#[cfg(target_os = "android")]
+fn luma_weights(matrix: ffmpeg::color::Space) -> Option<(f32, f32)> {
+    use ffmpeg::color::Space;
+    match matrix {
+        Space::BT709 => Some((0.2126, 0.0722)),
+        Space::BT470BG | Space::SMPTE170M | Space::Unspecified => Some((0.299, 0.114)),
+        _ => None,
+    }
+}
+
 /// The libvpx decoder that reads this stream's WebM alpha layer, when it
 /// has one the built-in decoder would drop.
 ///
@@ -655,6 +690,8 @@ struct Source {
     pts: Option<Rational>,
     /// How long the picture lasts, as the stream says, where it says.
     lasts: Option<Rational>,
+    /// The finished picture, when the graphics chip made it already.
+    drawn: Option<Frame>,
 }
 
 /// Decodes a file through libavcodec and libavfilter.
@@ -803,7 +840,29 @@ impl Decoder {
                     .and_then(|name| hardware::mediacodec_seat().map(|seat| (name, seat)));
                 match wrapped {
                     Some((name, seat)) => {
-                        match Self::open_codec(path, &stream, options, Codec::Named(name)) {
+                        #[cfg(target_os = "android")]
+                        let stage = Self::stage(options, &stream, coded);
+                        #[cfg(target_os = "android")]
+                        let (opened, stage) = match stage {
+                            Some(stage) => {
+                                let staged = Codec::Staged(name, &stage);
+                                match Self::open_codec(path, &stream, options, staged) {
+                                    Ok(opened) => (Ok(opened), Some(stage)),
+                                    Err(error) => {
+                                        crate::surface::refuse(&error.to_string());
+                                        let named = Codec::Named(name);
+                                        (Self::open_codec(path, &stream, options, named), None)
+                                    }
+                                }
+                            }
+                            None => {
+                                let named = Codec::Named(name);
+                                (Self::open_codec(path, &stream, options, named), None)
+                            }
+                        };
+                        #[cfg(not(target_os = "android"))]
+                        let opened = Self::open_codec(path, &stream, options, Codec::Named(name));
+                        match opened {
                             Ok((decoder, _)) => {
                                 hardware::note_wrapped(device, name);
                                 (
@@ -811,6 +870,8 @@ impl Decoder {
                                     Some(OnChip::Wrapped {
                                         device,
                                         _seat: seat,
+                                        #[cfg(target_os = "android")]
+                                        stage,
                                     }),
                                 )
                             }
@@ -992,6 +1053,22 @@ impl Decoder {
                 }
                 (None, Some(found))
             }
+            #[cfg(target_os = "android")]
+            Codec::Staged(name, stage) => {
+                let found = decoder::find_by_name(name).ok_or_else(|| Error::Missing {
+                    what: "decoder",
+                    name: name.to_owned(),
+                })?;
+                // SAFETY: the context is not opened yet. It takes its own
+                // reference to the device, and the window behind that.
+                unsafe {
+                    let raw = context.as_mut_ptr();
+                    (*raw).pkt_timebase = stream.time_base().into();
+                    (*raw).hw_device_ctx = ffmpeg::sys::av_buffer_ref(stage.device());
+                    (*raw).get_format = Some(hardware::pick_format);
+                }
+                (None, Some(found))
+            }
         };
         // Every core. libavcodec's API opens a decoder on one thread unless
         // told otherwise (the `ffmpeg` tool turns threads on for itself), and
@@ -1042,6 +1119,92 @@ impl Decoder {
             decoder.skip_frame(ffmpeg::Discard::NonKey);
         }
         Ok((decoder, accelerated))
+    }
+
+    /// The stage a stream's pictures are drawn from, when the caller asks
+    /// for that and the stream is one it draws: eight bits, in a matrix the
+    /// shader knows, with no chain to run on the picture.
+    #[cfg(target_os = "android")]
+    fn stage(
+        options: &DecodeOptions,
+        stream: &ffmpeg::format::stream::Stream<'_>,
+        coded: (u32, u32),
+    ) -> Option<crate::surface::Stage> {
+        // SAFETY: a live stream's codec parameters; a plain enum field.
+        let matrix =
+            ffmpeg::color::Space::from(unsafe { (*stream.parameters().as_ptr()).color_space });
+        let plain = options.direct
+            && options.size.is_some()
+            && options.frame_rate.is_none()
+            && !options.looping
+            && options.filter_chain.is_none()
+            && options.pre_chain.is_none()
+            && luma_weights(matrix).is_some();
+        if !plain || !crate::surface::usable() {
+            return None;
+        }
+        crate::surface::Stage::new(coded.0, coded.1)
+            .map_err(|why| crate::surface::refuse(&why))
+            .ok()
+    }
+
+    /// `frame` drawn at the size asked for, when it arrived on a stage.
+    #[cfg(target_os = "android")]
+    fn draw(&self, frame: &Video) -> Option<std::result::Result<Frame, String>> {
+        let Some(OnChip::Wrapped {
+            stage: Some(stage), ..
+        }) = self.hardware.as_ref()
+        else {
+            return None;
+        };
+        let shape = crate::surface::Shape {
+            width: self.width,
+            height: self.height,
+            rotation: self.rotation,
+            weights: luma_weights(self.color.matrix)?,
+            full_range: self.color.range == ffmpeg::color::Range::JPEG,
+        };
+        Some(stage.land(frame, &shape).and_then(|pixels| {
+            Frame::from_rgba(self.width, self.height, pixels)
+                .ok_or_else(|| "the picture came back the wrong size".to_owned())
+        }))
+    }
+
+    /// Seeks to the keyframe at or before `to` and hands that out next,
+    /// whatever `to` is: a scrub's, from a decoder that reads every frame
+    /// and can go on from there.
+    pub(crate) fn seek_keyframe(&mut self, to: Rational) -> Result<()> {
+        self.seek(to)?;
+        self.discard_before = None;
+        Ok(())
+    }
+
+    /// Lets go undrawn of every picture before the one on screen at `to`,
+    /// which must be ahead: a pass that wants one picture in thirty.
+    pub fn skip_to(&mut self, to: Rational) {
+        self.discard_before = Some(to);
+    }
+
+    /// Hands out frames `width` by `height` from the next one on; whether
+    /// that is a change.
+    pub(crate) fn resize(&mut self, width: u32, height: u32) -> bool {
+        if (self.width, self.height) == (width, height) {
+            return false;
+        }
+        (self.width, self.height) = (width, height);
+        self.options.size = Some((width, height));
+        self.graph = None;
+        true
+    }
+
+    /// Whether pictures are drawn by the graphics chip; see
+    /// [`DecodeOptions::direct`].
+    pub fn is_direct(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if let Some(OnChip::Wrapped { stage, .. }) = self.hardware.as_ref() {
+            return stage.is_some();
+        }
+        false
     }
 
     /// How many frames have been produced so far.
@@ -1416,22 +1579,47 @@ impl Decoder {
             // 4444 overlay's reds came back orange. Its frames are given
             // the stream's matrix where they say none. Only ProRes: the
             // other decoders tag their frames as their streams are tagged.
-            if self.decoder.id() == ffmpeg::codec::Id::PRORES
+            // MediaCodec's wrapper tags its frames with the phone's guess at
+            // the stream instead: BT.709 footage was read as BT.601 on a
+            // Galaxy S24+, its reds a tenth too dark, in the preview and
+            // the export both. The file's own word goes over it.
+            let wrapped = matches!(self.hardware, Some(OnChip::Wrapped { .. }));
+            if (wrapped || self.decoder.id() == ffmpeg::codec::Id::PRORES)
                 && self.color.matrix != ffmpeg::color::Space::Unspecified
             {
                 // SAFETY: a frame this reader owns; the matrix is a plain
                 // field the filtergraph reads with the picture.
                 unsafe {
                     let raw = frame.as_mut_ptr();
-                    if (*raw).colorspace == ffmpeg::sys::AVColorSpace::UNSPECIFIED {
+                    if wrapped || (*raw).colorspace == ffmpeg::sys::AVColorSpace::UNSPECIFIED {
                         (*raw).colorspace = self.color.matrix.into();
                     }
                 }
             }
+            #[cfg(target_os = "android")]
+            let drawn = match self.draw(&frame) {
+                Some(Ok(drawn)) => Some(drawn),
+                Some(Err(why)) => {
+                    // The picture is spent: software picks it up again, and
+                    // the readers after this one decode into memory.
+                    crate::surface::refuse(&why);
+                    self.options.direct = false;
+                    self.resume_in_software(pts, false)?;
+                    continue;
+                }
+                None => None,
+            };
+            #[cfg(not(target_os = "android"))]
+            let drawn = None;
             self.discard_before = None;
             self.discard_through = None;
             self.last_pts = pts;
-            return Ok(Some(Source { frame, pts, lasts }));
+            return Ok(Some(Source {
+                frame,
+                pts,
+                lasts,
+                drawn,
+            }));
         }
     }
 
@@ -1541,7 +1729,7 @@ impl Decoder {
 
     /// Without pacing: every source frame, in order.
     fn next_unpaced(&mut self) -> Result<Option<Frame>> {
-        let Some(source) = self.next_source()? else {
+        let Some(mut source) = self.next_source()? else {
             if self.options.looping
                 && let Some(last) = self.current.as_ref()
             {
@@ -1552,6 +1740,9 @@ impl Decoder {
             return Ok(None);
         };
         self.position = source.pts;
+        if let Some(drawn) = source.drawn.take() {
+            return Ok(Some(drawn));
+        }
         // The buffer source takes the picture it is handed, and a repeating
         // decoder needs that picture again after the end: it converts a
         // reference and keeps the original, as the paced path does.
@@ -2694,6 +2885,148 @@ mod tests {
             }
         }
         assert_eq!(chip_reader.hardware(), Some(HwDevice::MediaCodec));
+    }
+
+    /// Pictures drawn by the graphics chip beside those that come back
+    /// through memory: what each costs, and how far apart they look. Run
+    /// as the test above, with `CONCAT_DEVICE_SIZE` as `1920x1080`.
+    #[test]
+    #[ignore = "needs Android and a sample in CONCAT_DEVICE_SAMPLE"]
+    fn direct_pictures_cost_less_and_look_the_same() {
+        use std::time::Instant;
+        let Some(path) = std::env::var_os("CONCAT_DEVICE_SAMPLE").map(PathBuf::from) else {
+            return;
+        };
+        let number = |name: &str, or: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(or)
+        };
+        let count = number("CONCAT_DEVICE_FRAMES", 300);
+        let size = std::env::var("CONCAT_DEVICE_SIZE")
+            .ok()
+            .and_then(|size| {
+                let (width, height) = size.split_once('x')?;
+                Some((width.parse().ok()?, height.parse().ok()?))
+            })
+            .unwrap_or((1920, 1080));
+        // Processor time of the whole process, so the codec's own threads
+        // here count and the media service's do not.
+        let busy = || {
+            // SAFETY: a zeroed struct of integers, filled by the call.
+            unsafe {
+                let mut used: libc::rusage = std::mem::zeroed();
+                libc::getrusage(libc::RUSAGE_SELF, &mut used);
+                let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+                seconds(used.ru_utime) + seconds(used.ru_stime)
+            }
+        };
+        let options = |direct: bool| {
+            DecodeOptions::default()
+                .accelerated(HwDevice::MediaCodec)
+                .scaled_to(size.0, size.1)
+                .direct(direct)
+        };
+        let mut kept: Vec<Vec<Frame>> = Vec::new();
+        for direct in [false, true] {
+            let mut decoder = Decoder::open(&path, &options(direct)).expect("opens");
+            assert_eq!(decoder.is_direct(), direct, "decodes the way asked for");
+            let mut frames = Vec::new();
+            decoder.next_frame().expect("decodes").expect("a frame");
+            let (started, before) = (Instant::now(), busy());
+            let mut slowest = std::time::Duration::ZERO;
+            let mut read = 0;
+            while read < count {
+                let one = Instant::now();
+                let Some(frame) = decoder.next_frame().expect("decodes") else {
+                    break;
+                };
+                slowest = slowest.max(one.elapsed());
+                if read % 60 == 7 {
+                    frames.push(frame);
+                }
+                read += 1;
+            }
+            let (took, used) = (started.elapsed().as_secs_f64(), busy() - before);
+            eprintln!(
+                "direct {direct}: {read} frames at {:.0} a second, {:.2} ms of processor each, \
+                 slowest {slowest:?}",
+                read as f64 / took,
+                used * 1000.0 / read as f64
+            );
+            decoder.seek(Rational::ZERO).expect("seeks");
+            decoder.next_frame().expect("decodes").expect("a frame");
+            let started = Instant::now();
+            decoder.skip_to(Rational::new(3, 1));
+            decoder.next_frame().expect("decodes").expect("a frame");
+            eprintln!(
+                "direct {direct}: three seconds passed over in {:?}",
+                started.elapsed()
+            );
+            let mut waits = Vec::new();
+            for to in [(7, 3), (1, 1), (17, 6), (29, 10), (0, 1), (11, 4)] {
+                let started = Instant::now();
+                decoder.seek(Rational::new(to.0, to.1)).expect("seeks");
+                frames.push(decoder.next_frame().expect("decodes").expect("a frame"));
+                waits.push(started.elapsed().as_millis());
+            }
+            assert_eq!(decoder.is_direct(), direct, "still the way asked for");
+            eprintln!("direct {direct}: seeks in {waits:?} ms");
+            kept.push(frames);
+        }
+        assert_eq!(kept[0].len(), kept[1].len());
+        for (index, (memory, chip)) in kept[0].iter().zip(&kept[1]).enumerate() {
+            let sum: u64 = memory
+                .pixels()
+                .iter()
+                .zip(chip.pixels())
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            let mean = sum as f64 / memory.pixels().len() as f64;
+            eprintln!("picture {index}: {mean:.2} levels apart");
+            if let Some(out) = std::env::var_os("CONCAT_DEVICE_OUT").map(PathBuf::from) {
+                for (way, frame) in [("memory", memory), ("chip", chip)] {
+                    let jpeg = crate::encode::jpeg(frame, 85).expect("encodes");
+                    std::fs::write(out.join(format!("{index}-{way}.jpg")), jpeg).expect("writes");
+                }
+            }
+            assert!(mean < 6.0, "picture {index} is {mean:.2} levels off");
+        }
+    }
+
+    /// A keyframe for a scrub, on the processor and on the phone's chips:
+    /// which is there first. Run as the test above is.
+    #[cfg(target_os = "android")]
+    #[test]
+    #[ignore = "needs a device and CONCAT_DEVICE_SAMPLE"]
+    fn a_keyframe_comes_sooner_from_the_chips() {
+        let Some(path) = std::env::var_os("CONCAT_DEVICE_SAMPLE").map(PathBuf::from) else {
+            return;
+        };
+        let keyframes = crate::probe(&path)
+            .expect("probes")
+            .video
+            .expect("a picture")
+            .keyframes;
+        let base = DecodeOptions::default()
+            .accelerated(HwDevice::MediaCodec)
+            .scaled_to(1200, 674);
+        for (way, options) in [
+            ("processor", base.clone().nearest_keyframes()),
+            ("chips", base.direct(true)),
+        ] {
+            let mut decoder = Decoder::open(&path, &options).expect("opens");
+            decoder.next_frame().expect("decodes").expect("a frame");
+            let mut waits = Vec::new();
+            for at in keyframes.iter().rev().chain(keyframes.iter()) {
+                let begun = std::time::Instant::now();
+                decoder.seek(*at).expect("seeks");
+                decoder.next_frame().expect("decodes").expect("a frame");
+                waits.push(begun.elapsed().as_millis());
+            }
+            eprintln!("{way}: {waits:?} ms");
+        }
     }
 
     /// The pacer sits on top of the device exactly as it does the CPU: a
