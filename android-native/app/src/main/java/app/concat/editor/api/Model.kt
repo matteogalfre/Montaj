@@ -170,7 +170,9 @@ data class ProjectView(
         get() = clips.filter { it.kind == ClipKind.Video || it.kind == ClipKind.Image }.maxOfOrNull { it.end } ?: 0.0
 
     fun clip(id: String?) = clips.firstOrNull { it.id == id }
-    fun mediaOf(clip: Clip) = media.firstOrNull { it.id == clip.mediaId }
+    /** By id: the timeline asks for every clip it draws, at every frame. */
+    private val files by lazy { media.associateBy { it.id } }
+    fun mediaOf(clip: Clip) = files[clip.mediaId]
 
     companion object {
         fun from(json: JSONObject): ProjectView {

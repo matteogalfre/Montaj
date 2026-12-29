@@ -550,6 +550,79 @@ pub enum Request {
         /// them, faded out.
         #[serde(default)]
         fit: bool,
+        /// Seconds a picture stays up at least, as far as the number of
+        /// clips allows it; the marks' own pace when left out.
+        #[serde(default)]
+        at_least: Option<f64>,
+    },
+    /// Listens to everybody talking on the timeline, as a job:
+    /// [`Event::TalkProgress`] as it goes, ending in [`Event::TalkDone`] or
+    /// [`Event::TalkFailed`]. Heard once and kept: asked again, it answers
+    /// at once.
+    #[serde(rename = "talk.hear")]
+    TalkHear {
+        /// The project folder.
+        path: String,
+        /// The speech model that writes the words down, as the models list
+        /// names it; when absent only where somebody speaks is found.
+        #[serde(default)]
+        model: Option<String>,
+        /// The language spoken, as a code; found by ear when absent.
+        #[serde(default)]
+        language: Option<String>,
+    },
+    /// Stops a running listening.
+    #[serde(rename = "talk.cancel")]
+    TalkCancel {
+        /// The job [`Started`] named.
+        job: String,
+    },
+    /// Cuts the pauses out of what is said on the timeline, and the "um"s
+    /// and words said twice where the model times words well enough: one
+    /// undo step. Refused until [`Event::TalkDone`].
+    #[serde(rename = "talk.tighten")]
+    TalkTighten {
+        /// The project folder.
+        path: String,
+        /// The model it was heard with.
+        #[serde(default)]
+        model: Option<String>,
+        /// The language it was heard in.
+        #[serde(default)]
+        language: Option<String>,
+        /// The shortest pause that is cut, in seconds; 0.6 when absent.
+        #[serde(default)]
+        shortest: Option<f64>,
+        /// Seconds of a pause left beside the speech; 0.12 when absent.
+        #[serde(default)]
+        keep: Option<f64>,
+    },
+    /// Captions everything said on the timeline, clip by clip as it is cut
+    /// now, small enough for the longest word to fit: one undo step. Refused when no words were heard.
+    #[serde(rename = "talk.captions")]
+    TalkCaptions {
+        /// The project folder.
+        path: String,
+        /// The model it was heard with.
+        #[serde(default)]
+        model: Option<String>,
+        /// The language it was heard in.
+        #[serde(default)]
+        language: Option<String>,
+        /// The style, as [`Request::CaptionsStyles`] names one; classic
+        /// when absent.
+        #[serde(default)]
+        style: Option<String>,
+        /// "small", "medium" or "large"; medium when absent.
+        #[serde(default)]
+        size: Option<String>,
+        /// How far under the middle they sit, as a share of the frame's
+        /// height; where captions usually do when absent.
+        #[serde(default)]
+        offset_y: Option<f64>,
+        /// How the words are laid on screen, over the style's own layout.
+        #[serde(default)]
+        layout: Option<CaptionLayoutChange>,
     },
     /// Finds the masks the timeline's cutouts still need, as a job:
     /// [`Event::CutoutProgress`] as it goes, ending in
@@ -1647,6 +1720,38 @@ pub enum Event {
         /// Why.
         error: ApiError,
     },
+    /// The listening to what is said moved on.
+    #[serde(rename = "talk.progress")]
+    TalkProgress {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// How far it is, `0..=1`.
+        fraction: f32,
+    },
+    /// What is said is heard. The job is over.
+    #[serde(rename = "talk.done")]
+    TalkDone {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// The files somebody speaks in, by their ids in the bin.
+        spoken: Vec<String>,
+        /// How many words were written down.
+        words: usize,
+    },
+    /// The listening did not finish. The job is over.
+    #[serde(rename = "talk.failed")]
+    TalkFailed {
+        /// The job.
+        job: String,
+        /// The project folder.
+        path: String,
+        /// Why.
+        error: ApiError,
+    },
     /// Every mask the timeline's cutouts need is found. The job is over.
     #[serde(rename = "cutout.done")]
     CutoutDone {
@@ -1702,6 +1807,9 @@ impl Event {
             | Event::BeatsProgress { job, .. }
             | Event::BeatsDone { job, .. }
             | Event::BeatsFailed { job, .. }
+            | Event::TalkProgress { job, .. }
+            | Event::TalkDone { job, .. }
+            | Event::TalkFailed { job, .. }
             | Event::CutoutDone { job, .. }
             | Event::CutoutFailed { job, .. } => job,
         }

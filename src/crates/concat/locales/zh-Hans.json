@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "项目及其文件夹将被永久删除。从手机选取的媒体仍保留在手机上。",
   "phoneProjects.deleteTitle": "删除“{0}”？",
   "phoneProjects.inMemory": "内存引擎：构建时未包含原生库",
-  "phoneProjects.newTagline": "在手机上剪辑视频、照片和声音",
   "phoneProjects.noMatch": "没有与“{0}”匹配的内容。",
   "phoneProjects.none": "还没有项目。从上方开始一个。",
   "phoneProjects.projects": "项目",

@@ -2,6 +2,17 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Voiceover: recording from the microphone, asked for at run time. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The phone's own videos, photos and sounds read where they are, not
+         copied. Asked for at run time; without it each file is copied in.
+         "Selected" is named so that leave for a few files, which Android
+         takes back, is never mistaken for leave to read them all. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <!-- Speech models downloaded by the engine. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The export's foreground service and its progress notification. -->

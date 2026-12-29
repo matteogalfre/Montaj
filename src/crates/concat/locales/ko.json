@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "프로젝트와 폴더가 완전히 삭제됩니다. 휴대폰에서 가져온 미디어는 휴대폰에 그대로 남습니다.",
   "phoneProjects.deleteTitle": "\"{0}\"을(를) 삭제할까요?",
   "phoneProjects.inMemory": "인메모리 엔진: 네이티브 라이브러리 없이 빌드됨",
-  "phoneProjects.newTagline": "영상, 사진, 소리를 휴대폰에서 편집",
   "phoneProjects.noMatch": "\"{0}\"과(와) 일치하는 항목이 없습니다.",
   "phoneProjects.none": "아직 프로젝트가 없습니다. 위에서 시작하세요.",
   "phoneProjects.projects": "프로젝트",

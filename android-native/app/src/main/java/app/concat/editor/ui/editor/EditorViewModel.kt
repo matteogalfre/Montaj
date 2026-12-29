@@ -33,6 +33,7 @@ import app.concat.editor.concat
 import app.concat.editor.engine.PreviewBridge
 import app.concat.editor.export.ExportChoice
 import app.concat.editor.media.LightCopies
+import app.concat.editor.media.bringIn
 import app.concat.editor.media.copyIn
 import app.concat.editor.media.heat
 import app.concat.editor.media.isSound
@@ -154,6 +155,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             try {
                 val view = api.open(path)
                 _ui.update { it.copy(view = view) }
+                val lost = withContext(Dispatchers.IO) { view.media.count { it.path.isNotBlank() && !File(it.path).canRead() } }
+                if (lost > 0) say(t(R.string.phoneEditor_lostFiles, lost))
                 val made = withContext(Dispatchers.IO) { api.engine.preview(path).also { it.refresh() } }
                 preview = made
                 pending?.let { (surface, width, height) -> made.attachSurface(surface, width, height, MODE) }
@@ -497,7 +500,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         val clip = selectedClip() ?: return
         if (uri == null) return
         change(t(R.string.export_replace)) {
-            val file = withContext(Dispatchers.IO) { copyIn(uri) }
+            val file = withContext(Dispatchers.IO) { app.bringIn(uri) }
             api.clipsReplace(path, clip.id, file.absolutePath)
         }
     }
@@ -852,7 +855,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             val ids = mutableListOf<String>()
             for ((at, uri) in uris.withIndex()) {
                 _ui.update { it.copy(importing = at + 1 to uris.size) }
-                val file = withContext(Dispatchers.IO) { copyIn(uri) }
+                val file = withContext(Dispatchers.IO) { app.bringIn(uri) }
                 val after = api.import(path, file.absolutePath)
                 view = after
                 val id = after.createdId ?: after.media.firstOrNull { it.path == file.absolutePath || File(it.path).name == file.name }?.id
@@ -882,7 +885,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         change(t(R.string.phoneEditor_overlay)) {
             var view: ProjectView? = null
             for (uri in uris) {
-                val file = withContext(Dispatchers.IO) { copyIn(uri) }
+                val file = withContext(Dispatchers.IO) { app.bringIn(uri) }
                 val after = api.import(path, file.absolutePath)
                 val id = after.createdId ?: after.media.firstOrNull { it.path == file.absolutePath || File(it.path).name == file.name }?.id
                     ?: continue

@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "專案及其資料夾將永久刪除。從手機選取的媒體仍會留在手機上。",
   "phoneProjects.deleteTitle": "刪除「{0}」？",
   "phoneProjects.inMemory": "記憶體引擎：建置時未包含原生函式庫",
-  "phoneProjects.newTagline": "在手機上剪輯影片、照片和聲音",
   "phoneProjects.noMatch": "沒有符合「{0}」的項目。",
   "phoneProjects.none": "還沒有專案。從上方開始一個。",
   "phoneProjects.projects": "專案",

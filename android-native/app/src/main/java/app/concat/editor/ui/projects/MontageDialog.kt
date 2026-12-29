@@ -6,15 +6,22 @@ package app.concat.editor.ui.projects
 import android.app.Application
 import android.net.Uri
 import android.util.Log
+import androidx.annotation.StringRes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
@@ -29,6 +36,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -44,15 +53,20 @@ import app.concat.editor.concat
 import app.concat.editor.media.aspectOf
 import app.concat.editor.media.isSound
 import app.concat.editor.media.nameOf
+import app.concat.editor.media.rememberGallery
+import app.concat.editor.montage.Look
 import app.concat.editor.montage.Montage
 import app.concat.editor.montage.MontageChoice
 import app.concat.editor.montage.MontageStep
+import app.concat.editor.montage.TALK_MODELS
 import app.concat.editor.montage.makeMontage
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.GhostButton
 import app.concat.editor.ui.components.PanelLabel
+import app.concat.editor.ui.editor.ModelPicker
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
+import app.concat.editor.ui.theme.Radii
 import app.concat.editor.ui.theme.Spacing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -110,9 +124,18 @@ private val PACES = listOf(Marks.Auto to R.string.phoneMontage_paceAuto, Marks.E
  * [given] are the files shared to the app, if that is where it began.
  */
 @Composable
-fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade: (Montage) -> Unit, model: MontageViewModel = viewModel()) {
+fun MontageDialog(
+    given: List<Uri>,
+    name: String,
+    onDismiss: () -> Unit,
+    onMade: (Montage) -> Unit,
+    /** The ready-made template it is made with; the song is then a choice, and a title is offered. */
+    look: Look? = null,
+    model: MontageViewModel = viewModel(),
+) {
     val ui by model.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val talks = look?.talks == true
     var pictures by remember { mutableStateOf(emptyList<Uri>()) }
     var song by remember { mutableStateOf<Uri?>(null) }
     var songName by remember { mutableStateOf("") }
@@ -120,12 +143,22 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
     var seconds by remember { mutableStateOf<Double?>(30.0) }
     var marks by remember { mutableStateOf(Marks.Auto) }
     var keepSound by remember { mutableStateOf(false) }
+    var words by remember { mutableStateOf("") }
     LaunchedEffect(given) {
         val (sounds, seen) = withContext(Dispatchers.IO) { given.partition { context.isSound(it) } }
         if (seen.isNotEmpty()) pictures = seen
         sounds.firstOrNull()?.let { song = it }
     }
-    LaunchedEffect(pictures) { withContext(Dispatchers.IO) { context.aspectOf(pictures) }?.let { aspect = it } }
+    // Somebody talking is watched on a phone held upright, however it was filmed.
+    if (!talks) LaunchedEffect(pictures) { withContext(Dispatchers.IO) { context.aspectOf(pictures) }?.let { aspect = it } }
+    val store = context.concat.models
+    val models by store.state.collectAsStateWithLifecycle()
+    if (talks) LaunchedEffect(Unit) { store.refresh() }
+    val ears = models.info.transcribers.filter { !it.englishOnly }
+    val here = ears.filter { it.downloaded }
+    var picked by remember { mutableStateOf<String?>(null) }
+    // The best that is here: the one that times words, or else the largest.
+    val ear = here.firstOrNull { it.id == picked } ?: here.firstOrNull { it.id == TALK_MODELS.first() } ?: here.maxByOrNull { it.sizeBytes }
     LaunchedEffect(song) { songName = song?.let { uri -> withContext(Dispatchers.IO) { context.nameOf(uri) } }.orEmpty() }
     LaunchedEffect(ui.made) {
         ui.made?.let {
@@ -133,6 +166,8 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
             onMade(it)
         }
     }
+    val gallery = rememberGallery()
+    val sounds = rememberGallery(sounds = true)
     val pickPictures = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { if (it.isNotEmpty()) pictures = it }
     val pickSong = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) song = it }
     val running = ui.step
@@ -148,7 +183,7 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
         // Being made, only Cancel puts it away: a tap beside it would throw the work out.
         onDismissRequest = { if (running == null) onDismiss() },
         containerColor = ConcatColors.launchRaised,
-        title = { Text(stringResource(R.string.phoneMontage_title), style = ConcatType.title) },
+        title = { Text(stringResource(look?.name ?: R.string.phoneMontage_title), style = ConcatType.title) },
         text = {
             if (running != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
@@ -156,14 +191,16 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
                         when (running) {
                             is MontageStep.Adding -> stringResource(R.string.phoneEditor_importing, running.at, running.of)
                             is MontageStep.Listening -> stringResource(R.string.beats_listening)
-                            MontageStep.Arranging -> stringResource(R.string.phoneMontage_arranging)
+                            is MontageStep.Hearing -> stringResource(R.string.phoneVlog_hearing)
+                            MontageStep.Arranging -> stringResource(if (talks) R.string.phoneVlog_arranging else R.string.phoneMontage_arranging)
                         },
                         style = ConcatType.body,
                     )
                     LinearProgressIndicator(
                         progress = {
                             when (running) {
-                                is MontageStep.Adding -> (running.at - 1f) / running.of * 0.7f
+                                is MontageStep.Adding -> (running.at - 1f) / running.of * if (talks) 0.3f else 0.7f
+                                is MontageStep.Hearing -> 0.3f + 0.65f * running.fraction
                                 is MontageStep.Listening -> 0.7f + 0.25f * running.fraction
                                 MontageStep.Arranging -> 0.95f
                             }
@@ -175,19 +212,28 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
                 }
             } else {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                    PanelLabel(stringResource(R.string.phoneMontage_note))
+                    PanelLabel(stringResource(if (talks) R.string.phoneVlog_note else if (look == null) R.string.phoneMontage_note else R.string.phoneLooks_note))
                     Pick(
                         stringResource(R.string.phoneMontage_videos),
                         if (pictures.isEmpty()) "" else stringResource(R.string.phoneMontage_chosen, pictures.size),
-                    ) { pickPictures.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
-                    Pick(stringResource(R.string.phoneMontage_song), songName) { pickSong.launch(arrayOf("audio/*")) }
+                    ) { gallery { pickPictures.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) } }
+                    if (look != null) TitleField(words, if (talks) R.string.phoneVlog_hook else R.string.phoneLooks_title) { words = it }
+                    Pick(stringResource(if (look == null) R.string.phoneMontage_song else R.string.phoneLooks_song), songName) { sounds { pickSong.launch(arrayOf("audio/*")) } }
                     Choices(stringResource(R.string.phoneEditor_aspect), Aspect.entries, aspect, { it.label }) { aspect = it }
-                    Choices(
+                    if (song != null && !talks) Choices(
                         stringResource(R.string.phoneMontage_length), LENGTHS, seconds,
                         { if (it == null) stringResource(R.string.phoneMontage_wholeSong) else if (it < 60) "${it.toInt()} s" else "${(it / 60).toInt()} min" },
                     ) { seconds = it }
-                    Choices(stringResource(R.string.phoneMontage_pace), PACES, PACES.first { it.first == marks }, { stringResource(it.second) }) { marks = it.first }
-                    ChoiceChip(stringResource(R.string.phoneMontage_keepSound), selected = keepSound, onClick = { keepSound = !keepSound })
+                    if (look == null) Choices(stringResource(R.string.phoneMontage_pace), PACES, PACES.first { it.first == marks }, { stringResource(it.second) }) { marks = it.first }
+                    if (talks) {
+                        PanelLabel(stringResource(R.string.captions_captions))
+                        if (here.isEmpty()) PanelLabel(stringResource(R.string.phoneVlog_noModel))
+                        val shown = ears.filter { it.downloaded || it.id in TALK_MODELS }.sortedByDescending { it.id == TALK_MODELS.first() }
+                        ModelPicker(shown, ear?.id, models.downloads, { picked = it.id }, store::download)
+                        models.error?.let { Text(it, style = ConcatType.label, color = ConcatColors.danger) }
+                    } else {
+                        ChoiceChip(stringResource(R.string.phoneMontage_keepSound), selected = keepSound, onClick = { keepSound = !keepSound })
+                    }
                     ui.failure?.let { Text(it, style = ConcatType.label, color = ConcatColors.danger) }
                 }
             }
@@ -196,8 +242,8 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
             if (running == null) {
                 val music = song
                 TextButton(
-                    enabled = pictures.isNotEmpty() && music != null,
-                    onClick = { if (music != null) model.make(MontageChoice(name, pictures, music, aspect, seconds, marks, keepSound)) },
+                    enabled = pictures.isNotEmpty() && (music != null || look != null),
+                    onClick = { model.make(MontageChoice(name, pictures, music, aspect, seconds, look?.marks ?: marks, keepSound || talks, look, words, ear?.id?.takeIf { talks })) },
                 ) { Text(stringResource(R.string.start_create)) }
             }
         },
@@ -206,6 +252,28 @@ fun MontageDialog(given: List<Uri>, name: String, onDismiss: () -> Unit, onMade:
                 model.stop()
                 if (running == null) onDismiss()
             }) { Text(stringResource(R.string.common_cancel)) }
+        },
+    )
+}
+
+/** The words the template opens on; none at all is fine. */
+@Composable
+private fun TitleField(words: String, @StringRes hint: Int, onChange: (String) -> Unit) {
+    BasicTextField(
+        value = words,
+        onValueChange = { onChange(it.take(40)) },
+        singleLine = true,
+        textStyle = ConcatType.body.copy(color = ConcatColors.fg),
+        cursorBrush = SolidColor(ConcatColors.accent),
+        modifier = Modifier.fillMaxWidth(),
+        decorationBox = { field ->
+            Box(
+                Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(Radii.md)).background(ConcatColors.launchField).padding(horizontal = Spacing.md),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (words.isEmpty()) Text(stringResource(hint), style = ConcatType.body, color = ConcatColors.fgMuted)
+                field()
+            }
         },
     )
 }

@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Layihə və qovluğu həmişəlik silinir. Telefondan seçilən media telefonda qalır.",
   "phoneProjects.deleteTitle": "\"{0}\" silinsin?",
   "phoneProjects.inMemory": "Yaddaşdaxili mühərrik: yerli kitabxana olmadan yığılıb",
-  "phoneProjects.newTagline": "Video, foto və səs, telefonda montaj olunur",
   "phoneProjects.noMatch": "\"{0}\" ilə uyğun heç nə yoxdur.",
   "phoneProjects.none": "Hələ layihə yoxdur. Yuxarıdan birini başlat.",
   "phoneProjects.projects": "Layihələr",

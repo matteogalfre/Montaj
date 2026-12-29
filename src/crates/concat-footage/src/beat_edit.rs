@@ -18,6 +18,9 @@ use crate::edits::seconds;
 /// change it: long enough to see what it is of.
 const PACE: f64 = 0.8;
 
+/// A pace asked for is not made quicker than this to fit every clip.
+const SHORTEST: f64 = 0.3;
+
 /// A beat of the song as the timeline plays it, and whether a bar starts
 /// on it.
 pub type Beat = (Tick, bool);
@@ -48,6 +51,46 @@ pub fn paced(beats: &[Beat], clips: usize) -> Vec<Tick> {
         .map(every)
         .find(|marks| marks.len() >= clips)
         .unwrap_or_else(|| beats.iter().map(|(at, _)| *at).collect())
+}
+
+/// The marks of `marks` that leave about `least` seconds between one change
+/// and the next, from `from` on. With more clips than that has room for, less
+/// than `least`: every clip is worth more than a calm pace. `beats` are all
+/// of them, for when the marks alone are too few.
+pub fn spaced(
+    beats: &[Beat],
+    marks: &[Tick],
+    (from, to): (Tick, Tick),
+    clips: usize,
+    least: f64,
+) -> Vec<Tick> {
+    let all: Vec<Tick> = beats.iter().map(|(at, _)| *at).collect();
+    let apart = |marks: &[Tick], least: f64| -> Vec<Tick> {
+        let mut last = from;
+        marks
+            .iter()
+            .copied()
+            .filter(|at| {
+                let kept = *at < to && seconds(*at - last) >= least;
+                if kept {
+                    last = *at;
+                }
+                kept
+            })
+            .collect()
+    };
+    let mut least = least;
+    while least > SHORTEST {
+        // The end of the song is a change too.
+        for marks in [marks, &all[..]] {
+            let kept = apart(marks, least);
+            if kept.len() + 1 >= clips {
+                return kept;
+            }
+        }
+        least *= 0.8;
+    }
+    all
 }
 
 /// Lays `clips`, each with its length, from `from` on: a change on each of
@@ -253,6 +296,25 @@ mod tests {
         let used: std::collections::BTreeSet<_> = pieces.iter().map(|p| p.item).collect();
         assert_eq!(used.len(), 10, "none is lost");
         assert_eq!(pieces.last().unwrap().len, clips(&[2.0])[0].1, "left whole");
+    }
+
+    #[test]
+    fn a_calm_pace_gives_way_to_the_clips() {
+        let beats = song(20);
+        let bars: Vec<Tick> = beats.iter().filter(|b| b.1).map(|b| b.0).collect();
+        let gaps = |marks: &[Tick]| -> Vec<f64> {
+            marks
+                .windows(2)
+                .map(|two| seconds(two[1] - two[0]))
+                .collect()
+        };
+        let within = (at(0.0), at(20.0));
+        let few = spaced(&beats, &bars, within, 4, 2.5);
+        assert!(gaps(&few).iter().all(|gap| *gap >= 2.5), "{few:?}");
+        assert!(few.iter().all(|mark| bars.contains(mark)), "on the bars");
+        let many = spaced(&beats, &bars, within, 20, 2.5);
+        assert!(many.len() + 1 >= 20, "room for all of them");
+        assert!(many.iter().all(|mark| beats.iter().any(|b| b.0 == *mark)));
     }
 
     #[test]

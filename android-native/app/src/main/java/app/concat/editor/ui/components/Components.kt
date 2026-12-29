@@ -80,7 +80,7 @@ fun IconAction(
     ) { ConcatIcon(icon, tint = tint, size = size, label = label) }
 }
 
-/** The primary action: solid lime, dark ink. */
+/** The primary action: solid orange, dark ink. */
 @Composable
 fun AccentButton(
     text: String,
@@ -131,7 +131,7 @@ fun GhostButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier
     }
 }
 
-/** A choice among a few: lime outline and text when picked. */
+/** A choice among a few: accent outline and text when picked. */
 @Composable
 fun ChoiceChip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val shape = RoundedCornerShape(16.dp)
@@ -150,7 +150,7 @@ fun ChoiceChip(text: String, selected: Boolean, onClick: () -> Unit, modifier: M
     }
 }
 
-/** A labelled slider with its value on the right, lime on a dark rail. */
+/** A labelled slider with its value on the right, the accent on a dark rail. */
 @Composable
 fun ValueSlider(
     label: String,

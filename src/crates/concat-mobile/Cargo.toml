@@ -21,7 +21,9 @@ concat-doc.workspace = true
 concat-export.workspace = true
 concat-media.workspace = true
 concat-render.workspace = true
-concat-speech.workspace = true
+# The fast captions model is large and never fetched unasked; it is the only
+# one that times a word finely enough to cut an "um" out.
+concat-speech = { workspace = true, features = ["parakeet"] }
 uniffi = "=0.32.2"
 thiserror.workspace = true
 log = "0.4"

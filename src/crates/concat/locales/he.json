@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "הפרויקט והתיקייה שלו נמחקים לצמיתות. מדיה שנבחרה מהטלפון נשארת בטלפון.",
   "phoneProjects.deleteTitle": "למחוק את \"{0}\"?",
   "phoneProjects.inMemory": "מנוע בזיכרון: נבנה בלי הספרייה המקורית",
-  "phoneProjects.newTagline": "וידאו, תמונות וצליל, נערכים בטלפון",
   "phoneProjects.noMatch": "אין התאמות ל-\"{0}\".",
   "phoneProjects.none": "אין עדיין פרויקטים. התחל אחד למעלה.",
   "phoneProjects.projects": "פרויקטים",

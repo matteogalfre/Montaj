@@ -343,8 +343,34 @@ class ConcatApi(val engine: EngineBridge) {
         view(method("beats.cut").put("path", path).put("clipId", clipId).put("marks", marks.wire))
 
     /** The pictures laid one after another over the song [clipId], changing on its beats; with [fit], ending when it does. */
-    suspend fun beatsArrange(path: String, clipId: String, marks: Marks, fit: Boolean) =
-        view(method("beats.arrange").put("path", path).put("clipId", clipId).put("marks", marks.wire).put("fit", fit))
+    suspend fun beatsArrange(path: String, clipId: String, marks: Marks, fit: Boolean, atLeast: Double? = null) =
+        view(method("beats.arrange").put("path", path).put("clipId", clipId).put("marks", marks.wire).put("fit", fit).apply { if (atLeast != null) put("atLeast", atLeast) })
+
+    // -- somebody talking --
+
+    /**
+     * Hears everybody talking on the timeline, and writes the words down when a [model] is named. The files somebody
+     * speaks in, by their ids in the bin, and how many words there are.
+     */
+    suspend fun talkHear(path: String, model: String?, onStarted: (String) -> Unit = {}, onProgress: (Float) -> Unit = {}): Pair<Set<String>, Int> {
+        val heard = job("talk", onStarted, { onProgress(it.optDouble("fraction", 0.0).toFloat()) }) {
+            (request(method("talk.hear").put("path", path).apply { if (model != null) put("model", model) }) as JSONObject).getString("job")
+        }
+        val spoken = heard.optJSONArray("spoken")
+        return List(spoken?.length() ?: 0) { spoken!!.getString(it) }.toSet() to heard.optInt("words")
+    }
+
+    suspend fun talkCancel(job: String) = request(method("talk.cancel").put("job", job))
+
+    /** The pauses, and the "um"s where [model] times words well enough, cut out of what is said: one undo step. */
+    suspend fun talkTighten(path: String, model: String?, shortest: Double, keep: Double) = view(
+        method("talk.tighten").put("path", path).put("shortest", shortest).put("keep", keep).apply { if (model != null) put("model", model) },
+    )
+
+    /** Everything said, captioned clip by clip as it is cut now, [offsetY] under the middle: one undo step. */
+    suspend fun talkCaptions(path: String, model: String, style: String, size: String, offsetY: Double) = view(
+        method("talk.captions").put("path", path).put("model", model).put("style", style).put("size", size).put("offsetY", offsetY),
+    )
 
     // -- people cut out of their background --
 
@@ -390,9 +416,19 @@ object Commands {
     fun addClip(mediaId: String, trackId: String, start: Double, ripple: Boolean) =
         op("addClip").put("mediaId", mediaId).put("trackId", trackId).put("start", start).put("ripple", ripple)
 
-    fun addTextClip(start: Double, style: JSONObject, duration: Double? = null, trackId: String? = null) =
+    fun addTextClip(start: Double, style: JSONObject, duration: Double? = null, trackId: String? = null, offsetY: Double? = null) =
         op("addTextClip").put("trackId", trackId ?: JSONObject.NULL).put("above", true).put("start", start)
-            .put("style", style).apply { if (duration != null) put("duration", duration) }
+            .put("style", style).apply {
+                if (duration != null) put("duration", duration)
+                if (offsetY != null) put("offsetY", offsetY)
+            }
+
+    /** An effect or a filter over everything beneath it, on a lane of its own. */
+    fun addLayerClip(effectId: String, name: String, start: Double, duration: Double) =
+        op("addLayerClip").put("effectId", effectId).put("name", name).put("start", start).put("duration", duration)
+
+    /** The picture sized to leave none of the frame bare, as it stands at [at]. */
+    fun fillFrame(clipId: String, at: Double) = op("frameClip").put("clipId", clipId).put("framing", "fill").put("at", at)
 
     /** A caption lane's look ([look] is `{style, offsetY}`), every caption on it restyled to match, words kept. */
     fun setCaptionLook(trackId: String, look: JSONObject) = op("setCaptionLook").put("trackId", trackId).put("look", look)

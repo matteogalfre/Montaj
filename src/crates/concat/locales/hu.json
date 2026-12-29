@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "A projekt és a mappája véglegesen törlődik. A telefonról választott média a telefonon marad.",
   "phoneProjects.deleteTitle": "Törlöd a(z) „{0}” projektet?",
   "phoneProjects.inMemory": "Memóriabeli motor: natív könyvtár nélkül építve",
-  "phoneProjects.newTagline": "Videó, fotó és hang, a telefonon vágva",
   "phoneProjects.noMatch": "Nincs találat erre: „{0}”.",
   "phoneProjects.none": "Még nincs projekt. Indíts egyet fent.",
   "phoneProjects.projects": "Projektek",

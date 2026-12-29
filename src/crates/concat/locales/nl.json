@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Het project en de map worden definitief verwijderd. Media die van de telefoon zijn gekozen, blijven op de telefoon.",
   "phoneProjects.deleteTitle": "\"{0}\" verwijderen?",
   "phoneProjects.inMemory": "Engine in het geheugen: gebouwd zonder de native bibliotheek",
-  "phoneProjects.newTagline": "Video, foto's en geluid, gemonteerd op de telefoon",
   "phoneProjects.noMatch": "Niets komt overeen met \"{0}\".",
   "phoneProjects.none": "Nog geen projecten. Begin hierboven met een nieuw project.",
   "phoneProjects.projects": "Projecten",

@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Проєкт і його папка видаляються назавжди. Медіа, вибрані з телефона, залишаються на телефоні.",
   "phoneProjects.deleteTitle": "Видалити «{0}»?",
   "phoneProjects.inMemory": "Рушій у пам'яті: зібрано без нативної бібліотеки",
-  "phoneProjects.newTagline": "Відео, фото і звук: монтаж на телефоні",
   "phoneProjects.noMatch": "Нічого не знайдено за «{0}».",
   "phoneProjects.none": "Проєктів поки немає. Почніть новий вище.",
   "phoneProjects.projects": "Проєкти",

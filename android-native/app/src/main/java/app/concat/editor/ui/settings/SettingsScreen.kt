@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +58,7 @@ import app.concat.editor.api.ModelInfo
 import app.concat.editor.api.VersionInfo
 import app.concat.editor.concat
 import app.concat.editor.models.sizeLabel
+import app.concat.editor.media.keepsCopies
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.editor.ModelFacts
 import app.concat.editor.ui.icons.ConcatIcons
@@ -110,6 +112,8 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
         ) {
             item { Heading(stringResource(R.string.settings_language)) }
             item { LanguageRow() }
+            item { Heading(stringResource(R.string.phoneSettings_media)) }
+            item { CopiesRow() }
             item { Heading(stringResource(R.string.phoneSettings_captionsModels)) }
             items(models.info.transcribers, key = { "t-${it.id}" }) { info ->
                 ModelRow(info, models.downloads[info.id]?.fraction, onDownload = { model.models.download(info) }, onDelete = { deleting = info })
@@ -178,6 +182,27 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
             confirmButton = { TextButton(onClick = model.models::dismissError) { Text(stringResource(R.string.phoneCommon_ok)) } },
             text = { Text(message) },
         )
+    }
+}
+
+/** Whether what is picked is copied into the app, or read in the gallery where it takes no more room. */
+@Composable
+private fun CopiesRow() {
+    val context = LocalContext.current
+    var on by remember { mutableStateOf(context.keepsCopies) }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.surface).padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.phoneSettings_copies), color = Palette.text, fontSize = 14.sp)
+            Text(stringResource(R.string.phoneSettings_copiesNote), color = Palette.muted, fontSize = 11.sp)
+        }
+        Switch(checked = on, onCheckedChange = {
+            on = it
+            context.keepsCopies = it
+        })
     }
 }
 

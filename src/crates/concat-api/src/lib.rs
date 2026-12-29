@@ -36,6 +36,7 @@ mod montage;
 #[cfg(test)]
 mod project_close_tests;
 pub mod rpc;
+mod talk;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -250,6 +251,8 @@ pub struct Api {
     cutouts: Arc<Cutouts>,
     /// The search for masks [`Request::CutoutFind`] has running.
     masks: montage::MaskJob,
+    /// The listening [`Request::TalkHear`] has running.
+    talk: talk::TalkJob,
     stabilizers: Arc<Stabilizers>,
     monitor: Monitor,
     exporter: Exporter,
@@ -322,6 +325,7 @@ impl Api {
             titles: Titles::new(&dirs),
             cutouts: Arc::new(Cutouts::new(&dirs.data)),
             masks: montage::MaskJob::default(),
+            talk: talk::TalkJob::default(),
             stabilizers: Arc::new(Stabilizers::new()),
             monitor: Monitor::new(),
             exporter: Exporter::new(),
@@ -661,7 +665,56 @@ impl Api {
                 clip_id,
                 marks,
                 fit,
-            } => view(self.arrange_on_beats(&path, &clip_id, marks, fit)?),
+                at_least,
+            } => view(self.arrange_on_beats(&path, &clip_id, marks, fit, at_least)?),
+            Request::TalkHear {
+                path,
+                model,
+                language,
+            } => Ok(Reply::Started(self.hear_talk(&path, model, language)?)),
+            Request::TalkCancel { job } => {
+                self.cancel_talk(&job)?;
+                Ok(Reply::Done(Done {}))
+            }
+            Request::TalkTighten {
+                path,
+                model,
+                language,
+                shortest,
+                keep,
+            } => {
+                let ear = talk::Ear {
+                    model: model.as_deref(),
+                    language: language.as_deref(),
+                };
+                let usual = concat_footage::pauses::Pauses::default();
+                let settings = concat_footage::pauses::Pauses {
+                    shortest: shortest.unwrap_or(usual.shortest),
+                    keep: keep.unwrap_or(usual.keep),
+                };
+                view(self.tighten_talk(&path, ear, settings)?)
+            }
+            Request::TalkCaptions {
+                path,
+                model,
+                language,
+                style,
+                size,
+                offset_y,
+                layout,
+            } => {
+                let ear = talk::Ear {
+                    model: model.as_deref(),
+                    language: language.as_deref(),
+                };
+                let asked = talk::TalkCaptions {
+                    style: style.as_deref(),
+                    size: size.as_deref(),
+                    offset_y,
+                    layout,
+                };
+                view(self.caption_talk(&path, ear, asked)?)
+            }
             Request::CutoutFind { path } => Ok(Reply::Started(self.find_masks(&path)?)),
             Request::CutoutCancel { job } => {
                 self.cancel_masks(&job)?;
@@ -3600,7 +3653,8 @@ mod tests {
                 "concat.pop",
                 "concat.flash",
                 "concat.box",
-                "concat.subtle"
+                "concat.subtle",
+                "concat.punch"
             ]
         );
         assert_eq!(styles[1]["name"], "Highlight");

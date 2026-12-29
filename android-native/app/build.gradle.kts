@@ -25,7 +25,7 @@ val appName = "Montaj"
 // Its own version, apart from Concat's (which the engine still reports).
 // Raise it for every release: the version code comes from it, above every
 // Concat 0.x this was ever installed as.
-val appVersion = "1.0.0"
+val appVersion = "1.1.0"
 val appVersionCode: Int = appVersion.split('.').map { it.toInt() }
     .let { (major, minor, patch) -> (1 shl 24) + (major shl 16) + (minor shl 8) + patch }
 

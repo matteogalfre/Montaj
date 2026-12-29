@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Il progetto e la sua cartella vengono eliminati per sempre. I contenuti scelti dal telefono restano sul telefono.",
   "phoneProjects.deleteTitle": "Eliminare \"{0}\"?",
   "phoneProjects.inMemory": "Motore in memoria: creato senza la libreria nativa",
-  "phoneProjects.newTagline": "Video, foto e suono, montati sul telefono",
   "phoneProjects.noMatch": "Nessun risultato per \"{0}\".",
   "phoneProjects.none": "Ancora nessun progetto. Iniziane uno qui sopra.",
   "phoneProjects.projects": "Progetti",

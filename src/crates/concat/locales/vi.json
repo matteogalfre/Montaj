@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Dự án và thư mục của nó sẽ bị xóa vĩnh viễn. Phương tiện chọn từ điện thoại vẫn còn trên điện thoại.",
   "phoneProjects.deleteTitle": "Xóa \"{0}\"?",
   "phoneProjects.inMemory": "Công cụ trong bộ nhớ: tạo ra không có thư viện gốc",
-  "phoneProjects.newTagline": "Video, ảnh và âm thanh, dựng ngay trên điện thoại",
   "phoneProjects.noMatch": "Không có kết quả cho \"{0}\".",
   "phoneProjects.none": "Chưa có dự án nào. Hãy bắt đầu một dự án ở trên.",
   "phoneProjects.projects": "Dự án",

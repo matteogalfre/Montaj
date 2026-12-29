@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "پروژه و پوشه‌اش برای همیشه حذف می‌شوند. رسانه‌ای که از گوشی انتخاب شده روی گوشی می‌ماند.",
   "phoneProjects.deleteTitle": "«{0}» حذف شود؟",
   "phoneProjects.inMemory": "موتور درون حافظه: بدون کتابخانه بومی ساخته شده",
-  "phoneProjects.newTagline": "ویدیو، عکس و صدا، روی گوشی تدوین می‌شود",
   "phoneProjects.noMatch": "موردی برای «{0}» پیدا نشد.",
   "phoneProjects.none": "هنوز پروژه‌ای نیست. از بالا یکی شروع کن.",
   "phoneProjects.projects": "پروژه‌ها",

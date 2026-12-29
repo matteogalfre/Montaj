@@ -16,7 +16,8 @@ import java.io.IOException
 
 /*
  * Files from outside the app, picked or shared to it: the engine reads
- * paths, not content URIs, so each is copied into the app's storage.
+ * paths, not content URIs, so each is copied into the app's storage unless
+ * it can be read where it is ([bringIn]).
  */
 
 /** [uri]'s file copied into the app's storage. Blocks; off the main thread. */

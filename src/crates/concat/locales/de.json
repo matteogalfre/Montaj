@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Das Projekt und sein Ordner werden endgültig gelöscht. Medien, die vom Handy gewählt wurden, bleiben auf dem Handy.",
   "phoneProjects.deleteTitle": "„{0}“ löschen?",
   "phoneProjects.inMemory": "Speicher-Engine: ohne die native Bibliothek erstellt",
-  "phoneProjects.newTagline": "Video, Fotos und Ton, auf dem Handy geschnitten",
   "phoneProjects.noMatch": "Nichts passt zu „{0}“.",
   "phoneProjects.none": "Noch keine Projekte. Starte oben eines.",
   "phoneProjects.projects": "Projekte",

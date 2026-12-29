@@ -108,6 +108,7 @@ impl Book {
             | Event::SpeechFailed { error, .. }
             | Event::ReverseFailed { error, .. }
             | Event::BeatsFailed { error, .. }
+            | Event::TalkFailed { error, .. }
             | Event::CutoutFailed { error, .. } => {
                 status.state = if error.code == ErrorCode::Cancelled {
                     JobState::Cancelled
@@ -125,6 +126,7 @@ impl Book {
             Event::CaptionsDone { .. }
             | Event::ModelsDone { .. }
             | Event::BeatsDone { .. }
+            | Event::TalkDone { .. }
             | Event::CutoutDone { .. } => {
                 status.state = JobState::Done;
                 status.fraction = 1.0;
@@ -144,7 +146,7 @@ impl Book {
                 status.stage = Some("reversing".to_owned());
                 status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
             }
-            Event::BeatsProgress { fraction, .. } => {
+            Event::BeatsProgress { fraction, .. } | Event::TalkProgress { fraction, .. } => {
                 status.stage = Some("listening".to_owned());
                 status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
             }

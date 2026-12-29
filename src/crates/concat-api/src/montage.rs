@@ -221,6 +221,7 @@ impl Api {
         clip_id: &str,
         marks: BeatMarks,
         fit: bool,
+        at_least: Option<f64>,
     ) -> Result<EditorView, ApiError> {
         let song = self.song(path, clip_id)?;
         let document = self.session(path)?.document();
@@ -255,6 +256,10 @@ impl Api {
                 .collect(),
         };
         let within = (song.start, song.end);
+        let changes = match at_least {
+            Some(least) => beat_edit::spaced(&beats, &changes, within, clips.len(), least),
+            None => changes,
+        };
         let mut commands = Vec::new();
         let pieces = if fit {
             let (pieces, over) = beat_edit::fit(&clips, &beats, &changes, within, song.rate);
@@ -599,6 +604,7 @@ mod tests {
             clip_id: song.clone(),
             marks: BeatMarks::Second,
             fit: true,
+            at_least: None,
         })));
         let all = clips(&api, &path);
         let end = |wanted: bool| {
@@ -629,6 +635,7 @@ mod tests {
                 clip_id: song.clone(),
                 marks: BeatMarks::Every,
                 fit,
+                at_least: None,
             })));
             let last = clips(&api, &path)
                 .iter()

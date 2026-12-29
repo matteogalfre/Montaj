@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "प्रोजेक्ट और उसका फ़ोल्डर हमेशा के लिए मिट जाएंगे। फ़ोन से चुनी गई मीडिया फ़ोन में ही रहेगी।",
   "phoneProjects.deleteTitle": "\"{0}\" मिटाएं?",
   "phoneProjects.inMemory": "इन-मेमोरी इंजन: नेटिव लाइब्रेरी के बिना बना",
-  "phoneProjects.newTagline": "वीडियो, फ़ोटो और आवाज़, फ़ोन पर ही एडिट करें",
   "phoneProjects.noMatch": "\"{0}\" से कुछ नहीं मिला।",
   "phoneProjects.none": "अभी कोई प्रोजेक्ट नहीं है। ऊपर से शुरू करें।",
   "phoneProjects.projects": "प्रोजेक्ट",

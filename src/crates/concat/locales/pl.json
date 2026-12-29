@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Projekt i jego folder zostaną usunięte na zawsze. Multimedia wybrane z telefonu zostają na telefonie.",
   "phoneProjects.deleteTitle": "Usunąć „{0}”?",
   "phoneProjects.inMemory": "Silnik w pamięci: zbudowany bez biblioteki natywnej",
-  "phoneProjects.newTagline": "Wideo, zdjęcia i dźwięk, montowane na telefonie",
   "phoneProjects.noMatch": "Nic nie pasuje do „{0}”.",
   "phoneProjects.none": "Brak projektów. Zacznij nowy powyżej.",
   "phoneProjects.projects": "Projekty",

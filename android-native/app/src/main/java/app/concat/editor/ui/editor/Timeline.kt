@@ -185,7 +185,7 @@ fun Timeline(
     var scrollY by remember { mutableStateOf<Float?>(null) }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    val measurer = rememberTextMeasurer()
+    val measurer = rememberTextMeasurer(LABELS)
     val words = MainWords(
         cover = stringResource(R.string.phoneCover_title),
         muted = stringResource(R.string.phoneTimeline_muted),
@@ -495,7 +495,7 @@ fun Timeline(
             }
             if (main != null) drawMainExtras(measurer, words, glyphs, media, view, main, selected, cover, ::x)
 
-            // The selection: a thick lime frame and chunky white handles.
+            // The selection: a thick accent frame and chunky white handles.
             val chosen = view.clip(selected)
             if (chosen != null && moving?.clipId != chosen.id) {
                 layout.rows.getOrNull(layout.rowOfTrack(chosen.trackId))?.let { row ->
@@ -533,7 +533,7 @@ fun Timeline(
 
         drawRuler(measurer, position, scale, centre)
 
-        // The playhead: a 2dp lime line with a knob that springs under a finger.
+        // The playhead: a 2dp accent line with a knob that springs under a finger.
         val head = ConcatColors.accent
         val knobY = RULER.toPx() - 7.dp.toPx()
         drawLine(head, Offset(centre, knobY), Offset(centre, size.height), strokeWidth = 2.dp.toPx())
@@ -833,7 +833,7 @@ private fun DrawScope.drawBadge(measurer: TextMeasurer, text: String, at: Offset
 private fun DrawScope.drawFilmstrip(media: MediaCache, file: String, clip: Clip, box: Rect, alpha: Float) {
     val tile = box.height
     val tilesWanted = ceil(box.width / tile).toInt().coerceAtLeast(1)
-    val count = MediaCache.bucket(tilesWanted).coerceAtMost(60)
+    val count = if (clip.kind == ClipKind.Image) 1 else MediaCache.bucket(tilesWanted).coerceAtMost(60)
     val from = if (clip.kind == ClipKind.Image) 0.0 else clip.sourceStart
     val to = if (clip.kind == ClipKind.Image) 0.0 else clip.sourceStart + clip.duration * clip.speed
     val key = StripKey(file, round2(from), round2(to), count, tile.roundToInt().coerceIn(16, 240))
@@ -863,6 +863,9 @@ private fun DrawScope.drawFilmstrip(media: MediaCache, file: String, clip: Clip,
     }
 }
 
+/** Labels kept laid out: a talk has dozens of captions on screen, drawn again at every frame that plays. */
+private const val LABELS = 160
+
 private fun round2(value: Double) = (value * 100).roundToInt() / 100.0
 
 /** The clip's stretch of its file's loudness outline, mirrored about the lane's middle. */
@@ -887,15 +890,15 @@ private fun DrawScope.drawWaveform(media: MediaCache, projectPath: String, file:
     }
 }
 
-/** The selected clip's frame: 3dp lime, white handles outside each end, and its length. */
+/** The selected clip's frame: 3dp accent, white handles outside each end, and its length. */
 private fun DrawScope.drawSelection(measurer: TextMeasurer, clip: Clip, left: Float, right: Float, row: LaneRow, alpha: Float) {
     if (right < -HANDLE.toPx() || left > size.width + HANDLE.toPx()) return
     val stroke = 3.dp.toPx()
     val top = row.top - stroke / 2f
     val bottom = row.bottom + stroke / 2f
-    val lime = ConcatColors.accent.copy(alpha = alpha)
+    val accent = ConcatColors.accent.copy(alpha = alpha)
     drawRoundRect(
-        lime,
+        accent,
         Offset(left, top),
         Size(max(2f, right - left), bottom - top),
         CornerRadius(2.dp.toPx()),

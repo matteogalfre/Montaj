@@ -4,39 +4,40 @@
 package app.concat.editor.ui.projects
 
 import android.app.Application
-import android.net.Uri
-import android.util.Log
-import app.concat.editor.BuildConfig
-import app.concat.editor.R
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.stringResource
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.text.format.DateUtils
 import android.text.format.Formatter
+import android.util.Log
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -50,12 +51,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -64,17 +67,26 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.concat.editor.BuildConfig
+import app.concat.editor.R
 import app.concat.editor.api.ProjectInfo
 import app.concat.editor.concat
 import app.concat.editor.media.copiesOnlyOf
+import app.concat.editor.montage.Look
+import app.concat.editor.montage.looks
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
@@ -274,7 +286,8 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
 private fun tileColumns() = (LocalConfiguration.current.screenWidthDp / 200).coerceAtLeast(2)
 
 /**
- * Home: a big New project card, quick actions, and the projects as a grid
+ * Home: a big New project card, four tools by their whole names, the
+ * ready-made templates in a row, and the projects as a grid
  * of cards with their frames, lengths and dates. A long press on a card
  * renames, duplicates or deletes it.
  */
@@ -295,6 +308,10 @@ fun ProjectsScreen(
     var creating by remember { mutableStateOf<String?>(null) }
     var templates by remember { mutableStateOf(false) }
     var montage by remember { mutableStateOf<List<Uri>?>(null) }
+    // The ready-made template picked, on its way to being filled.
+    var dressing by remember { mutableStateOf<Look?>(null) }
+    val context = LocalContext.current
+    val looks by produceState(emptyList<Look>()) { value = withContext(Dispatchers.IO) { context.looks() } }
     LaunchedEffect(montageOf) {
         if (montageOf != null) {
             montage = montageOf
@@ -316,6 +333,12 @@ fun ProjectsScreen(
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painterResource(R.drawable.ic_mark), contentDescription = null,
+                        // The mark sits in the middle of a launcher's wide margin; here it has its own edge.
+                        modifier = Modifier.size(36.dp).clip(RoundedCornerShape(Radii.md)).background(ConcatColors.accent).scale(1.45f),
+                    )
+                    Spacer(Modifier.width(Spacing.md))
                     Text(BuildConfig.APP_NAME, style = ConcatType.display, color = ConcatColors.fg, modifier = Modifier.weight(1f))
                     IconAction(ConcatIcons.Settings, stringResource(R.string.common_settings), onSettings)
                 }
@@ -326,11 +349,28 @@ fun ProjectsScreen(
         }
         item(span = { GridItemSpan(maxLineSpan) }) { NewProjectCard { creating = "" } }
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                QuickAction(ConcatIcons.Wand, stringResource(R.string.phoneMontage_title), Modifier.weight(1f)) { montage = emptyList() }
-                QuickAction(ConcatIcons.Rows, stringResource(R.string.mediaPane_autoCaptions), Modifier.weight(1f)) { creating = "captions" }
-                QuickAction(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), Modifier.weight(1f)) { creating = "speech" }
-                QuickAction(ConcatIcons.Slot, stringResource(R.string.mediaPane_templates), Modifier.weight(1f)) { templates = true }
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                ToolRow {
+                    ToolTile(ConcatIcons.Wand, R.string.phoneHome_montage, R.string.phoneHome_montageNote) { montage = emptyList() }
+                    ToolTile(ConcatIcons.Rows, R.string.phoneHome_captions, R.string.phoneHome_captionsNote) { creating = "captions" }
+                }
+                ToolRow {
+                    ToolTile(ConcatIcons.Waveform, R.string.phoneHome_voice, R.string.phoneHome_voiceNote) { creating = "speech" }
+                    ToolTile(ConcatIcons.Slot, R.string.phoneHome_templates, R.string.phoneHome_templatesNote) { templates = true }
+                }
+            }
+        }
+        if (looks.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column {
+                    Row(Modifier.fillMaxWidth().padding(top = Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.phoneHome_templatesReady), style = ConcatType.title, color = ConcatColors.fg, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { templates = true }) { Text(stringResource(R.string.phoneHome_seeAll), style = ConcatType.label, color = ConcatColors.accent) }
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                        items(looks, key = { it.id }) { look -> LookTile(look, Modifier.width(104.dp)) { dressing = look } }
+                    }
+                }
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -381,15 +421,26 @@ fun ProjectsScreen(
         )
     }
     montage?.let { given ->
-        val noBeat = stringResource(R.string.phoneMontage_noBeat)
         MontageDialog(
             given,
             name = stringResource(R.string.phoneMontage_defaultName, datedName()),
             onDismiss = { montage = null },
             onMade = { made ->
                 montage = null
-                onMontage(made.path, noBeat.takeIf { !made.onBeat })
+                onMontage(made.path, made.note?.let(context::getString))
             },
+        )
+    }
+    dressing?.let { look ->
+        MontageDialog(
+            emptyList(),
+            name = "${stringResource(look.name)} ${datedName()}",
+            onDismiss = { dressing = null },
+            onMade = { made ->
+                dressing = null
+                onMontage(made.path, made.note?.let(context::getString))
+            },
+            look = look,
         )
     }
     renaming?.let { project ->
@@ -414,7 +465,10 @@ fun ProjectsScreen(
         )
     }
     if (templates) {
-        TemplatesSheet(onDismiss = { templates = false }, onOpen = { path ->
+        TemplatesSheet(looks, onLook = {
+            templates = false
+            dressing = it
+        }, onDismiss = { templates = false }, onOpen = { path ->
             templates = false
             model.reload()
             onOpen(path, null)
@@ -432,45 +486,46 @@ fun ProjectsScreen(
 
 @Composable
 private fun NewProjectCard(onClick: () -> Unit) {
-    Box(
-        Modifier.fillMaxWidth().height(128.dp).clip(RoundedCornerShape(Radii.xl))
-            .background(ConcatColors.launchRaised)
-            .border(1.dp, ConcatColors.line, RoundedCornerShape(Radii.xl))
-            .clickable(onClickLabel = stringResource(R.string.start_newProject), onClick = onClick),
-        contentAlignment = Alignment.CenterStart,
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 112.dp).clip(RoundedCornerShape(Radii.xl))
+            .background(Brush.linearGradient(listOf(ConcatColors.accentHover, ConcatColors.accent)))
+            .clickable(onClickLabel = stringResource(R.string.start_newProject), onClick = onClick)
+            .padding(horizontal = Spacing.xl, vertical = Spacing.lg),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.padding(horizontal = Spacing.xl), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(56.dp).clip(CircleShape).background(ConcatColors.accent), contentAlignment = Alignment.Center) {
-                ConcatIcon(ConcatIcons.Plus, tint = ConcatColors.onAccent, size = 28.dp)
-            }
-            Spacer(Modifier.width(Spacing.lg))
-            Column {
-                Text(stringResource(R.string.start_newProject), style = ConcatType.title.copy(fontSize = ConcatType.title.fontSize * 1.15f), color = ConcatColors.fg)
-                Spacer(Modifier.height(2.dp))
-                Text(stringResource(R.string.phoneProjects_newTagline), style = ConcatType.label, color = ConcatColors.fgMuted)
-            }
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.start_newProject), style = ConcatType.display.copy(fontSize = 22.sp), color = ConcatColors.onAccent)
+            Spacer(Modifier.height(2.dp))
+            Text(stringResource(R.string.phoneHome_newNote), style = ConcatType.body, color = ConcatColors.onAccent.copy(alpha = 0.8f))
+        }
+        Spacer(Modifier.width(Spacing.md))
+        Box(Modifier.size(52.dp).clip(CircleShape).background(ConcatColors.onAccent), contentAlignment = Alignment.Center) {
+            ConcatIcon(ConcatIcons.Plus, tint = ConcatColors.accentHover, size = 26.dp)
         }
     }
 }
 
+/** Two tools side by side, as tall as the taller. */
 @Composable
-private fun QuickAction(icon: ImageVector, label: String, modifier: Modifier, note: String? = null, enabled: Boolean = true, onClick: () -> Unit) {
-    Column(
-        modifier.height(88.dp).clip(RoundedCornerShape(Radii.lg)).background(ConcatColors.launchPanel)
-            .clickable(enabled = enabled, onClick = onClick).padding(Spacing.md),
-        verticalArrangement = Arrangement.SpaceBetween,
+private fun ToolRow(tools: @Composable RowScope.() -> Unit) =
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.md), content = tools)
+
+/** A tool by its whole name and what it does, however long either is. */
+@Composable
+private fun RowScope.ToolTile(icon: ImageVector, name: Int, note: Int, onClick: () -> Unit) {
+    Row(
+        Modifier.weight(1f).fillMaxHeight().heightIn(min = 68.dp).clip(RoundedCornerShape(Radii.lg)).background(ConcatColors.launchPanel)
+            .clickable(onClick = onClick).padding(Spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(32.dp).clip(CircleShape).background(ConcatColors.raised), contentAlignment = Alignment.Center) {
-                ConcatIcon(icon, tint = if (enabled) ConcatColors.accent else ConcatColors.fgDim, size = 18.dp)
-            }
-            Spacer(Modifier.weight(1f))
-            if (note != null) {
-                Text(note, style = ConcatType.badge, color = ConcatColors.fgDim,
-                    modifier = Modifier.clip(RoundedCornerShape(Radii.xs)).background(ConcatColors.raised).padding(horizontal = 5.dp, vertical = 2.dp))
-            }
+        Box(Modifier.size(38.dp).clip(RoundedCornerShape(Radii.md)).background(ConcatColors.accentSoft), contentAlignment = Alignment.Center) {
+            ConcatIcon(icon, tint = ConcatColors.accent, size = 20.dp)
         }
-        Text(label, style = ConcatType.label, color = if (enabled) ConcatColors.fg else ConcatColors.fgDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.width(Spacing.sm + 2.dp))
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(name), style = ConcatType.body.copy(fontWeight = FontWeight.SemiBold), color = ConcatColors.fg)
+            Text(stringResource(note), style = ConcatType.caption, color = ConcatColors.fgMuted)
+        }
     }
 }
 

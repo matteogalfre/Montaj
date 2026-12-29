@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "Projekt i njegova mapa brišu se zauvijek. Medij odabran s telefona ostaje na telefonu.",
   "phoneProjects.deleteTitle": "Obrisati \"{0}\"?",
   "phoneProjects.inMemory": "Mehanizam u memoriji: izrađen bez izvorne biblioteke",
-  "phoneProjects.newTagline": "Video, fotografije i zvuk, montirani na telefonu",
   "phoneProjects.noMatch": "Ništa se ne podudara s \"{0}\".",
   "phoneProjects.none": "Još nema projekata. Pokreni jedan gore.",
   "phoneProjects.projects": "Projekti",

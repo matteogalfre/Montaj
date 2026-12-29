@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "يُحذف المشروع ومجلده نهائيًا. تبقى الوسائط المختارة من الهاتف على الهاتف.",
   "phoneProjects.deleteTitle": "حذف \"{0}\"؟",
   "phoneProjects.inMemory": "محرك في الذاكرة: بُني بدون المكتبة الأصلية",
-  "phoneProjects.newTagline": "فيديو وصور وصوت، تُقص على الهاتف",
   "phoneProjects.noMatch": "لا شيء يطابق \"{0}\".",
   "phoneProjects.none": "لا توجد مشاريع بعد. ابدأ واحدًا من الأعلى.",
   "phoneProjects.projects": "المشاريع",

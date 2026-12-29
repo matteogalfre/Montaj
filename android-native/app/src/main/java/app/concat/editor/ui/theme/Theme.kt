@@ -27,7 +27,7 @@ import app.concat.editor.api.ClipKind
 /*
  * Concat's identity on the phone: the desktop's dark theme
  * (src/crates/concat/ui/theme/dark.slint) as Compose tokens. One accent,
- * lime, for every primary action, the selection and the playhead.
+ * orange, for every primary action, the selection and the playhead.
  */
 
 /** Surfaces, text, accent and status: dark.slint's values. */
@@ -48,11 +48,11 @@ object ConcatColors {
     val fgDim = Color(0xFF6E6E73)
     val fgHot = Color(0xFFFFFFFF)
 
-    val accent = Color(0xFFCBF53F)
-    val accentHover = Color(0xFFD9FF63)
-    val accentSoft = Color(0x33CBF53F)
-    /** Ink on the accent: text and icons on a lime button. */
-    val onAccent = Color(0xFF15220A)
+    val accent = Color(0xFFFF7A1A)
+    val accentHover = Color(0xFFFFA24D)
+    val accentSoft = Color(0x33FF7A1A)
+    /** Ink on the accent: text and icons on an orange button. */
+    val onAccent = Color(0xFF1F0D00)
 
     val green = Color(0xFF30D158)
     val warn = Color(0xFFFFB340)

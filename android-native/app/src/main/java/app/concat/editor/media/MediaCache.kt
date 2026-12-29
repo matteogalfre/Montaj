@@ -5,6 +5,8 @@ package app.concat.editor.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.os.Build
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.getValue
@@ -14,6 +16,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import app.concat.editor.api.ConcatApi
 import app.concat.editor.api.Peaks
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -66,7 +69,8 @@ class MediaCache(private val api: ConcatApi, private val scope: CoroutineScope, 
             scope.launch(Dispatchers.Main) {
                 try {
                     val file = withContext(Dispatchers.IO) { keptAt(key) }
-                    val image = withContext(Dispatchers.IO) { file?.let(::read) } ?: gate.withPermit {
+                    val still = key.to <= key.from
+                    val image = if (still) withContext(Dispatchers.IO) { picture(File(key.file), key.height) } else withContext(Dispatchers.IO) { file?.let(::read) } ?: gate.withPermit {
                         val bytes = api.mediaFilmstrip(key.file, key.from, key.to, key.count, key.height)
                         withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
                     }?.also { made ->
@@ -124,6 +128,20 @@ class MediaCache(private val api: ConcatApi, private val scope: CoroutineScope, 
         val name = "${key.file}|$length|${source.lastModified()}|${key.from}|${key.to}|${key.count}|${key.height}"
         val digest = MessageDigest.getInstance("SHA-256").digest(name.toByteArray())
         return File(kept, digest.take(16).joinToString("") { "%02x".format(it) } + ".jpg")
+    }
+
+    /** A photo, upright, [height] tall: the engine makes strips of what has a length only. */
+    private fun picture(file: File, height: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, size)
+            return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = (size.outHeight / height).coerceAtLeast(1) })
+        }
+        return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+            val by = height.toFloat() / info.size.height
+            decoder.setTargetSize((info.size.width * by).roundToInt().coerceAtLeast(1), height)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
     }
 
     private fun read(file: File): Bitmap? {

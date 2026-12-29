@@ -94,6 +94,7 @@ import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.ProjectView
 import app.concat.editor.concat
+import app.concat.editor.media.rememberGallery
 import app.concat.editor.ui.components.AccentButton
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
@@ -227,7 +228,9 @@ fun EditorScreen(
     val pickReplacementSound = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         model.replace(uri)
     }
-    fun addMedia() = pickVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    val gallery = rememberGallery()
+    val sounds = rememberGallery(sounds = true)
+    fun addMedia() = gallery { pickVisual.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
 
     val view = ui.view
     // Opened for captions on a project with nothing in it to caption (the
@@ -243,7 +246,7 @@ fun EditorScreen(
         askedForVideo = true
         if (view.clips.none { it.kind.hasSound }) {
             panel = null
-            pickForCaptions.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            gallery { pickForCaptions.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
         }
     }
     LaunchedEffect(incoming, view != null) {
@@ -467,11 +470,11 @@ fun EditorScreen(
                                 panel = null
                             },
                             addMedia = ::addMedia,
-                            addOverlay = { pickOverlay.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
-                            addAudio = { pickAudio.launch(arrayOf("audio/*")) },
+                            addOverlay = { gallery { pickOverlay.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) } },
+                            addAudio = { sounds { pickAudio.launch(arrayOf("audio/*")) } },
                             replace = { sound ->
-                                if (sound) pickReplacementSound.launch(arrayOf("audio/*"))
-                                else pickReplacement.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                if (sound) sounds { pickReplacementSound.launch(arrayOf("audio/*")) }
+                                else gallery { pickReplacement.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
                             },
                             reversing = ui.reversing,
                             cutting = ui.cutting,

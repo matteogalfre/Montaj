@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "プロジェクトとそのフォルダは完全に削除されます。端末から選んだメディアは端末に残ります。",
   "phoneProjects.deleteTitle": "「{0}」を削除しますか?",
   "phoneProjects.inMemory": "インメモリエンジン: ネイティブライブラリなしでビルド",
-  "phoneProjects.newTagline": "動画、写真、音声をスマホで編集",
   "phoneProjects.noMatch": "「{0}」に一致するものがありません。",
   "phoneProjects.none": "プロジェクトはまだありません。上から作成しましょう。",
   "phoneProjects.projects": "プロジェクト",

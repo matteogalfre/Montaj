@@ -608,7 +608,6 @@
   "phoneProjects.deleteBody": "O projeto e a pasta dele são apagados de vez. A mídia escolhida no celular continua no celular.",
   "phoneProjects.deleteTitle": "Excluir \"{0}\"?",
   "phoneProjects.inMemory": "Motor em memória: criado sem a biblioteca nativa",
-  "phoneProjects.newTagline": "Vídeo, fotos e som, editados no celular",
   "phoneProjects.noMatch": "Nada corresponde a \"{0}\".",
   "phoneProjects.none": "Nenhum projeto ainda. Comece um acima.",
   "phoneProjects.projects": "Projetos",
